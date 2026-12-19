@@ -3,7 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F6F8FC"
+    android:background="#F4F7FB"
     android:fillViewport="true">
 
     <LinearLayout
@@ -18,11 +18,11 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingBottom="12dp">
+            android:paddingBottom="14dp">
 
             <com.google.android.material.imageview.ShapeableImageView
-                android:layout_width="46dp"
-                android:layout_height="46dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:scaleType="centerCrop"
                 android:src="@mipmap/ic_launcher"
                 app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Medium" />
@@ -37,38 +37,48 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Yan LuxDongle Flasher"
+                    android:text="LuxFlasher"
                     android:textColor="#0F172A"
-                    android:textSize="17sp"
+                    android:textSize="20sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="ESP32-C3 USB OTG • Yan-IoT v1.0"
+                    android:text="ESP32-C3 USB OTG"
                     android:textColor="#64748B"
                     android:textSize="12sp" />
             </LinearLayout>
 
-            <TextView
-                android:id="@+id/tvBadge"
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardBadge"
                 android:layout_width="wrap_content"
-                android:layout_height="28dp"
-                android:background="#E3F2FD"
-                android:gravity="center"
-                android:paddingHorizontal="12dp"
-                android:text="● Sẵn sàng"
-                android:textColor="#1565C0"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:layout_height="30dp"
+                app:cardBackgroundColor="#E0ECFF"
+                app:cardCornerRadius="15dp"
+                app:cardElevation="0dp"
+                app:strokeColor="#93C5FD"
+                app:strokeWidth="1dp">
+
+                <TextView
+                    android:id="@+id/tvBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:paddingHorizontal="12dp"
+                    android:text="● Sẵn sàng"
+                    android:textColor="#0F62FE"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+            </com.google.android.material.card.MaterialCardView>
         </LinearLayout>
 
-        <!-- Card Cấu hình OTG & Firmware -->
+        <!-- Card 1: USB OTG & Baud Rate -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             app:cardBackgroundColor="#FFFFFF"
-            app:cardCornerRadius="14dp"
+            app:cardCornerRadius="16dp"
             app:cardElevation="0dp"
             app:strokeColor="#E2E8F0"
             app:strokeWidth="1dp">
@@ -93,89 +103,136 @@
                         android:ellipsize="middle"
                         android:singleLine="true"
                         android:text="OTG: Chưa thấy USB-TTL"
-                        android:textColor="#1E293B"
-                        android:textSize="13sp"
+                        android:textColor="#0F172A"
+                        android:textSize="13.5sp"
                         android:textStyle="bold" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnRefresh"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="wrap_content"
-                        android:layout_height="36dp"
+                        android:layout_height="34dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
-                        android:text="Kết nối OTG"
+                        android:text="Kết nối"
                         android:textSize="12sp" />
                 </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:layout_marginBottom="6dp"
+                    android:text="TỐC ĐỘ TRUYỀN (BAUD)"
+                    android:textColor="#64748B"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButtonToggleGroup
+                    android:id="@+id/toggleBaud"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:checkedButton="@id/btnBaud115200"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnBaud115200"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="115200"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnBaud230400"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="230400"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnBaud460800"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="460800"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Card 2: Firmware Source -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            app:cardBackgroundColor="#FFFFFF"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="0dp"
+            app:strokeColor="#E2E8F0"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:text="NGUỒN FIRMWARE"
+                    android:textColor="#64748B"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButtonToggleGroup
+                    android:id="@+id/toggleSource"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:checkedButton="@id/btnSourceGithub"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSourceGithub"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="GitHub Mới Nhất"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSourceLocal"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="File Trên Máy"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Tốc độ:"
-                        android:textColor="#475569"
-                        android:textSize="13sp" />
-
-                    <Spinner
-                        android:id="@+id/spinnerBaud"
-                        android:layout_width="116dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp" />
-
-                    <View
-                        android:layout_width="0dp"
-                        android:layout_height="1dp"
-                        android:layout_weight="1" />
-
-                    <com.google.android.material.materialswitch.MaterialSwitch
-                        android:id="@+id/switchAutoBoot"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:text="Tự nhận Boot"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginVertical="10dp"
-                    android:background="#E2E8F0" />
-
-                <RadioGroup
-                    android:id="@+id/rgSource"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal">
-
-                    <RadioButton
-                        android:id="@+id/rbGithub"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:checked="true"
-                        android:text="GitHub (mới nhất)"
-                        android:textSize="12.5sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbLocal"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="File trên máy"
-                        android:textSize="12.5sp" />
-                </RadioGroup>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -187,12 +244,12 @@
                         android:ellipsize="middle"
                         android:singleLine="true"
                         android:text="firmware/yan-lux-dongle-firmware.factory.bin"
-                        android:textColor="#1565C0"
+                        android:textColor="#0F62FE"
                         android:textSize="12sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnPickFw"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="wrap_content"
                         android:layout_height="34dp"
                         android:layout_marginStart="8dp"
@@ -205,49 +262,51 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Action Buttons -->
+        <!-- Primary & Secondary Actions (Mobile Ergonomic) -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnFlash"
+            android:layout_width="match_parent"
+            android:layout_height="50dp"
+            android:layout_marginTop="12dp"
+            android:text="Nạp Firmware Mới"
+            android:textSize="14.5sp"
+            android:textStyle="bold"
+            app:cornerRadius="14dp" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="8dp"
             android:orientation="horizontal">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnBackup"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="0dp"
-                android:layout_height="46dp"
-                android:layout_marginEnd="6dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="5dp"
                 android:layout_weight="1"
-                android:text="Backup Gốc"
-                android:textSize="12sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnFlash"
-                android:layout_width="0dp"
-                android:layout_height="46dp"
-                android:layout_marginHorizontal="3dp"
-                android:layout_weight="1.15"
-                android:text="Nạp Firmware"
+                android:text="Backup Gốc (4 MB)"
                 android:textSize="12.5sp"
-                android:textStyle="bold" />
+                app:cornerRadius="12dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnRestore"
-                style="@style/Widget.Material3.Button.TonalButton"
+                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="0dp"
-                android:layout_height="46dp"
-                android:layout_marginStart="6dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="5dp"
                 android:layout_weight="1"
-                android:text="Khôi phục"
-                android:textSize="12sp" />
+                android:text="Khôi phục Gốc"
+                android:textSize="12.5sp"
+                app:cornerRadius="12dp" />
         </LinearLayout>
 
         <!-- Progress -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="12dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -257,7 +316,8 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:max="100"
-                app:trackCornerRadius="4dp" />
+                app:trackCornerRadius="4dp"
+                app:trackThickness="6dp" />
 
             <TextView
                 android:id="@+id/tvStatus"
@@ -265,7 +325,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="10dp"
                 android:text="0%"
-                android:textColor="#475569"
+                android:textColor="#334155"
                 android:textSize="12sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -273,10 +333,10 @@
         <!-- Console Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
-            android:layout_height="200dp"
+            android:layout_height="180dp"
             android:layout_marginTop="10dp"
             app:cardBackgroundColor="#0F172A"
-            app:cardCornerRadius="12dp"
+            app:cardCornerRadius="14dp"
             app:cardElevation="0dp">
 
             <LinearLayout
@@ -295,9 +355,9 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="CONSOLE"
+                        android:text="ESP32-C3 CONSOLE"
                         android:textColor="#94A3B8"
-                        android:textSize="11sp"
+                        android:textSize="10.5sp"
                         android:textStyle="bold" />
 
                     <TextView
@@ -334,7 +394,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             app:cardBackgroundColor="#EFF6FF"
-            app:cardCornerRadius="12dp"
+            app:cardCornerRadius="14dp"
             app:cardElevation="0dp"
             app:strokeColor="#93C5FD"
             app:strokeWidth="1dp">
@@ -349,7 +409,7 @@
                     android:id="@+id/tvSolutionTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Mẹo nhanh: Đưa Dongle vào Boot Mode"
+                    android:text="Đưa Dongle vào Boot Mode"
                     android:textColor="#1D4ED8"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -359,7 +419,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="1) Nối chân HDMI 12 với GND (16/17).\n2) Cắm USB-TTL qua cáp OTG vào điện thoại, đợi 2 giây rồi ngắt dây HDMI 12."
+                    android:text="1) Nối HDMI 12 với GND (16/17).\n2) Cắm USB-TTL qua cáp OTG, đợi 2 giây rồi ngắt dây HDMI 12 — app tự nhận chip."
                     android:textColor="#1E293B"
                     android:textSize="12sp" />
             </LinearLayout>

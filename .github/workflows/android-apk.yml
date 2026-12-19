@@ -35,23 +35,24 @@ jobs:
 
       - name: Rename APK
         run: |
-          cp tools/android-flasher/app/build/outputs/apk/release/app-release.apk Yan-LuxDongle-Flasher.apk
-          ls -lh Yan-LuxDongle-Flasher.apk
+          cp tools/android-flasher/app/build/outputs/apk/release/app-release.apk LuxFlasher.apk
+          ls -lh LuxFlasher.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yan-LuxDongle-Flasher-APK
-          path: Yan-LuxDongle-Flasher.apk
+          name: LuxFlasher-APK
+          path: LuxFlasher.apk
           retention-days: 90
 
       - name: Commit APK into tools folder
         run: |
-          cp Yan-LuxDongle-Flasher.apk tools/Yan-LuxDongle-Flasher.apk
+          rm -f tools/Yan-LuxDongle-Flasher.apk
+          cp LuxFlasher.apk tools/LuxFlasher.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add tools/Yan-LuxDongle-Flasher.apk
+          git add -A tools/
           if ! git diff --cached --quiet; then
-            git commit -m "Update built tools/Yan-LuxDongle-Flasher.apk [skip ci]"
+            git commit -m "Update built tools/LuxFlasher.apk [skip ci]"
             git push
           fi

@@ -18,19 +18,15 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
-import android.widget.ArrayAdapter
 import android.widget.EditText
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
@@ -50,14 +46,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var usbManager: UsbManager
+    private lateinit var cardBadge: MaterialCardView
     private lateinit var tvBadge: TextView
     private lateinit var tvUsbPort: TextView
     private lateinit var btnRefresh: MaterialButton
-    private lateinit var spinnerBaud: Spinner
-    private lateinit var switchAutoBoot: MaterialSwitch
-    private lateinit var rgSource: RadioGroup
-    private lateinit var rbGithub: RadioButton
-    private lateinit var rbLocal: RadioButton
+    private lateinit var toggleBaud: MaterialButtonToggleGroup
+    private lateinit var toggleSource: MaterialButtonToggleGroup
     private lateinit var tvFwPath: TextView
     private lateinit var btnPickFw: MaterialButton
     private lateinit var btnBackup: MaterialButton
@@ -118,7 +112,7 @@ class MainActivity : AppCompatActivity() {
 
     private val autoBootRunnable = object : Runnable {
         override fun run() {
-            if (!isBusy.get() && switchAutoBoot.isChecked && !bootDetected) {
+            if (!isBusy.get() && !bootDetected) {
                 probeBootModeOnce()
             }
             mainHandler.postDelayed(this, 2200)
@@ -148,14 +142,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
+        cardBadge = findViewById(R.id.cardBadge)
         tvBadge = findViewById(R.id.tvBadge)
         tvUsbPort = findViewById(R.id.tvUsbPort)
         btnRefresh = findViewById(R.id.btnRefresh)
-        spinnerBaud = findViewById(R.id.spinnerBaud)
-        switchAutoBoot = findViewById(R.id.switchAutoBoot)
-        rgSource = findViewById(R.id.rgSource)
-        rbGithub = findViewById(R.id.rbGithub)
-        rbLocal = findViewById(R.id.rbLocal)
+        toggleBaud = findViewById(R.id.toggleBaud)
+        toggleSource = findViewById(R.id.toggleSource)
         tvFwPath = findViewById(R.id.tvFwPath)
         btnPickFw = findViewById(R.id.btnPickFw)
         btnBackup = findViewById(R.id.btnBackup)
@@ -169,10 +161,7 @@ class MainActivity : AppCompatActivity() {
         tvSolutionTitle = findViewById(R.id.tvSolutionTitle)
         tvSolutionBody = findViewById(R.id.tvSolutionBody)
 
-        val bauds = listOf("115200", "230400", "460800")
-        spinnerBaud.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, bauds)
-        spinnerBaud.setSelection(0)
-        appendLog("Sẵn sàng. Cắm USB-TTL qua cáp OTG vào Samsung để bắt đầu.\n")
+        appendLog("Sẵn sàng. Cắm USB-TTL qua cáp OTG vào điện thoại để bắt đầu.\n")
     }
 
     private fun setupListeners() {
@@ -181,8 +170,9 @@ class MainActivity : AppCompatActivity() {
             scanUsbDevices(requestIfMissing = true)
         }
 
-        rgSource.setOnCheckedChangeListener { _, checkedId ->
-            val isLocal = checkedId == R.id.rbLocal
+        toggleSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val isLocal = checkedId == R.id.btnSourceLocal
             btnPickFw.isEnabled = isLocal && !isBusy.get()
             tvFwPath.text = if (isLocal) {
                 localFwUri?.lastPathSegment ?: "Chưa chọn file .factory.bin..."
@@ -298,7 +288,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectedBaud(): Int = (spinnerBaud.selectedItem?.toString() ?: "115200").toIntOrNull() ?: 115200
+    private fun selectedBaud(): Int = when (toggleBaud.checkedButtonId) {
+        R.id.btnBaud230400 -> 230400
+        R.id.btnBaud460800 -> 460800
+        else -> 115200
+    }
 
     private fun onBackupClicked() {
         if (!ensureUsbReady()) return
@@ -357,7 +351,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onFlashClicked() {
         if (!ensureUsbReady()) return
-        val fromGithub = rbGithub.isChecked
+        val fromGithub = toggleSource.checkedButtonId == R.id.btnSourceGithub
         if (!fromGithub && localFwUri == null) {
             setBadge("Chưa chọn .bin", Kind.ERROR)
             setSolution(Kind.ERROR, "Chưa chọn file Firmware", "Bấm \"Chọn .bin\" hoặc chuyển sang \"GitHub (mới nhất)\".")
@@ -518,7 +512,7 @@ class MainActivity : AppCompatActivity() {
         btnFlash.isEnabled = enabled
         btnRestore.isEnabled = enabled
         btnRefresh.isEnabled = enabled
-        btnPickFw.isEnabled = enabled && rbLocal.isChecked
+        btnPickFw.isEnabled = enabled && toggleSource.checkedButtonId == R.id.btnSourceLocal
     }
 
     private fun downloadGithubFirmware(): ByteArray {
@@ -617,14 +611,15 @@ class MainActivity : AppCompatActivity() {
     private enum class Kind { INFO, RUNNING, SUCCESS, ERROR }
 
     private fun setBadge(text: String, kind: Kind) {
-        val (bg, fg) = when (kind) {
-            Kind.INFO -> "#E3F2FD" to "#1565C0"
-            Kind.RUNNING -> "#FFF3E0" to "#E65100"
-            Kind.SUCCESS -> "#E8F5E9" to "#2E7D32"
-            Kind.ERROR -> "#FFEBEE" to "#C62828"
+        val (bg, stroke, fg) = when (kind) {
+            Kind.INFO -> Triple("#E0ECFF", "#93C5FD", "#0F62FE")
+            Kind.RUNNING -> Triple("#FFF3E0", "#FDBA74", "#E65100")
+            Kind.SUCCESS -> Triple("#E8F5E9", "#86EFAC", "#2E7D32")
+            Kind.ERROR -> Triple("#FFEBEE", "#FCA5A5", "#C62828")
         }
         tvBadge.text = "● $text"
-        tvBadge.setBackgroundColor(Color.parseColor(bg))
+        cardBadge.setCardBackgroundColor(Color.parseColor(bg))
+        cardBadge.strokeColor = Color.parseColor(stroke)
         tvBadge.setTextColor(Color.parseColor(fg))
     }
 
