@@ -1,0 +1,3017 @@
+# ==============================================================================
+# LuxPower Dongle (ESP32-C3) - Multi-Customer Factory Firmware (1 .bin for all boards)
+# Reconstructed from firmware.otadd.bin (solarbox.cust_luxdandiu)
+#
+# CẤU TRÚC FILE ĐƯỢC PHÂN VÙNG THÀNH 2 KHU VỰC ĐỘC LẬP:
+#   - KHU VỰC 1 (Nửa trên):  LuxPower Dongle Core
+#       RS485/UART auto-detect, LuxCloud TCP:4346, LuxLocal TCP:8000, WAN IP,
+#       MQTT TLS, 56 cảm biến Inverter & 14 nút điều khiển Inverter.
+#   - KHU VỰC 2 (Nửa dưới):  Bộ tính tiền điện 3 giá EVN & Tiết kiệm Mặt trời
+#       Nằm trọn trong khối `packages: evn_tou_billing:` ở cuối file.
+#       Muốn đổi đơn giá, khung giờ, hay tắt hẳn tính năng tiền điện:
+#       chỉ cần chỉnh đúng KHU VỰC 2 (không đụng tới KHU VỰC 1).
+# ==============================================================================
+# ==============================================================================
+# >>> BẮT ĐẦU KHU VỰC 1: LUXPOWER DONGLE CORE <<<
+# ==============================================================================
+
+substitutions:
+  version: LUX_DONGLE_V2
+
+esphome:
+  name: yan-lux-dongle
+  name_add_mac_suffix: false
+  compile_process_limit: 1
+  environment_variables:
+    ESPHOME_PCH_ENABLE: "0"
+  build_path: "../build/dev_${version}"
+  project:
+    name: solarbox.cust_luxdandiu
+    version: "2026.12.04-luxcloud-v7-grid-status"
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: |-
+            id(lux_in).assign(400, 0);
+            id(lux_hold).assign(240, 0);
+            id(lux_ext5000).assign(127, 0);
+            id(lux_uart_rx_buf).reserve(256);
+            id(lux_cloud_rx_buf).reserve(256);
+            id(lux_local_fds).clear();
+            id(lux_local_last_rx).clear();
+            id(lux_local_rx_bufs).clear();
+            id(lux_last_rx_ms) = millis();
+            id(lux_proto_switch_ms) = millis();
+            if (id(lux_server_ip_nvs)[0] < '0' || id(lux_server_ip_nvs)[0] > '9') {
+              strncpy(id(lux_server_ip_nvs).data(), "120.79.53.27", 15);
+              id(lux_server_ip_nvs)[15] = '\0';
+            }
+            id(lux_server_ip_sensor).publish_state(std::string(id(lux_server_ip_nvs).data()));
+            id(lux_cloud_connection_status).publish_state(false);
+            id(ivt_connection_status).publish_state(false);
+            id(lux_local_clients).publish_state(0);
+
+esp32:
+  variant: esp32c3
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+
+wifi:
+  reboot_timeout: 0s
+  use_address: nha_cua_yan.local
+  ap:
+    password: "0393656939"
+    ap_timeout: 60s
+
+external_components:
+  - source: github://bixpii/luxpower-dongle-c3@main
+    components: [captive_portal]
+
+captive_portal:
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    id: ota_esphome
+    password: !secret ota_password
+  - platform: http_request
+    id: ota_http
+
+http_request:
+  useragent: esphome/luxpower-dongle
+  timeout: 15s
+  verify_ssl: true
+
+mqtt:
+  broker: bixpii.duckdns.org
+  port: 8883
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  tls: true
+  discovery: true
+  discovery_prefix: homeassistant
+  discovery_unique_id_generator: mac
+  on_connect:
+    then:
+      - globals.set:
+          id: mqtt_online_state
+          value: "true"
+      - lambda: |-
+          id(lux_sens_force) = 0x03;
+          id(lux_in_dirty_mask) |= (id(lux_in_valid_mask) & 0x03);
+          id(lux_hold_dirty_mask) |= (id(lux_hold_valid_mask) & 0x1E);
+          if (!id(lux_wan_ip).empty()) id(wan_ip_sensor).publish_state(id(lux_wan_ip));
+          if (!id(lux_inv_model).empty()) id(ivt_model).publish_state(id(lux_inv_model));
+          if (!id(lux_inv_fw).empty()) id(ivt_firmware).publish_state(id(lux_inv_fw));
+          if (!id(lux_inv_phase_str).empty()) id(ivt_phase).publish_state(id(lux_inv_phase_str));
+          if (!id(lux_grid_status).empty()) id(grid_status_sensor).publish_state(id(lux_grid_status));
+  on_disconnect:
+    then:
+      - globals.set:
+          id: mqtt_online_state
+          value: "false"
+
+logger:
+  level: INFO
+
+# ==============================================================================
+# ESP32-C3 Hardware UART + RS485 Flow Control
+# ==============================================================================
+uart:
+  - id: uart_modbus
+    rx_pin:
+      number: GPIO2
+      ignore_strapping_warning: true
+    tx_pin: GPIO3
+    baud_rate: 19200
+    rx_buffer_size: 256
+
+output:
+  - platform: gpio
+    id: rs485_dir
+    pin:
+      number: GPIO0
+      inverted: true
+  - platform: gpio
+    id: led_wifi
+    pin:
+      number: GPIO5
+      inverted: true
+  - platform: gpio
+    id: led_inv
+    pin:
+      number: GPIO6
+      inverted: true
+  - platform: gpio
+    id: led_cloud
+    pin:
+      number: GPIO7
+      inverted: true
+
+# ==============================================================================
+# Shared State (UART Register Cache, LuxCloud TCP:4346, LuxLocal TCP:8000)
+# ==============================================================================
+globals:
+  - id: lux_resetting
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: mqtt_online_state
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  # Register caches
+  - id: lux_in
+    type: std::vector<uint16_t>
+    restore_value: no
+  - id: lux_hold
+    type: std::vector<uint16_t>
+    restore_value: no
+  - id: lux_ext5000
+    type: std::vector<uint16_t>
+    restore_value: no
+  - id: lux_has_ext5000
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  # UART protocol state (0 = Dongle 18-byte, 1 = Modbus RTU 8-byte; auto-toggles if offline)
+  - id: lux_active_proto
+    type: int
+    restore_value: no
+    initial_value: "1"
+  - id: lux_proto_switch_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_inv_online
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_last_rx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_last_tx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_sens_hb_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_sens_force
+    type: uint8_t
+    restore_value: no
+    initial_value: "3"
+  - id: lux_inv_sn
+    type: std::string
+    restore_value: no
+    initial_value: '"0000000000"'
+  - id: lux_is_3phase
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_model_logged
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_3p_nvs_checked
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_inv_model
+    type: std::string
+    restore_value: no
+  - id: lux_inv_fw
+    type: std::string
+    restore_value: no
+  - id: lux_inv_phase_str
+    type: std::string
+    restore_value: no
+  - id: lux_grid_status
+    type: std::string
+    restore_value: no
+  - id: lux_grid_cand
+    type: std::string
+    restore_value: no
+  - id: lux_grid_cnt
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_uart_rx_buf
+    type: std::vector<uint8_t>
+    restore_value: no
+  - id: lux_in_valid_mask
+    type: uint16_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_hold_valid_mask
+    type: uint16_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_in_dirty_mask
+    type: uint16_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_hold_dirty_mask
+    type: uint16_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_pending_func
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_pending_reg
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_pending_cnt
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_fast_poll_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_slow_step
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_sens_step0
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_sens_step1
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  # AC Charge 60m timer state
+  - id: lux_ac60_req
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_ac60_active
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_ac60_stage
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  # LuxCloud TCP:4346 client state
+  - id: lux_server_ip_nvs
+    type: std::array<char, 16>
+    restore_value: yes
+    initial_value: "{'1','2','0','.','7','9','.','5','3','.','2','7',0,0,0,0}"
+  - id: lux_cloud_sock
+    type: int
+    restore_value: no
+    initial_value: "-1"
+  - id: lux_cloud_state
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_cloud_backoff
+    type: int
+    restore_value: no
+    initial_value: "30"
+  - id: lux_cloud_connected
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lux_cloud_last_push_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_cloud_last_rx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_cloud_conn_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_cloud_rx_buf
+    type: std::vector<uint8_t>
+    restore_value: no
+
+  # LuxLocal TCP:8000 server state
+  - id: lux_local_listen_fd
+    type: int
+    restore_value: no
+    initial_value: "-1"
+  - id: lux_local_fds
+    type: std::vector<int>
+    restore_value: no
+  - id: lux_local_last_rx
+    type: std::vector<uint32_t>
+    restore_value: no
+  - id: lux_local_rx_bufs
+    type: std::vector<std::vector<uint8_t>>
+    restore_value: no
+
+  # Public WAN IP fetcher state (non-blocking HTTP:80, zero extra ESP-IDF deps)
+  - id: lux_wan_sock
+    type: int
+    restore_value: no
+    initial_value: "-1"
+  - id: lux_wan_state
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_wan_host_idx
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: lux_wan_last_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_wan_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: lux_wan_rx
+    type: std::string
+    restore_value: no
+  - id: lux_wan_ip
+    type: std::string
+    restore_value: no
+
+# ==============================================================================
+# Core Protocol Scripts (UART Read/Write, LuxCloud C2 Builder, Cloud Reconnect)
+# ==============================================================================
+script:
+  - id: reset_button_hold
+    mode: restart
+    then:
+      - delay: 10s
+      - script.execute: reset_button_reboot
+  - id: reset_button_reboot
+    mode: single
+    then:
+      - logger.log:
+          level: INFO
+          format: "Reset button held 10s -> erasing Wi-Fi & custom name, rebooting!"
+      - lambda: |-
+          id(lux_resetting) = true;
+          id(led_wifi).turn_on();
+          id(led_inv).turn_on();
+          id(led_cloud).turn_on();
+          esphome::captive_portal::CaptivePortal::save_device_name_nvs("");
+          esphome::captive_portal::CaptivePortal::save_device_display_nvs("");
+          if (wifi::global_wifi_component != nullptr) {
+            wifi::global_wifi_component->save_wifi_sta("", "");
+          }
+          global_preferences->sync();
+      - delay: 1s
+      - lambda: |-
+          App.safe_reboot();
+  - id: lux_send_c2_read
+    parameters:
+      fd: int
+      fn: int
+      sr: int
+      vc: int
+    then:
+      - lambda: |-
+          if (fd < 0 || (fn != 0x03 && fn != 0x04) || vc <= 0 || vc > 127) return;
+          uint8_t resp[320]{0};
+          std::string dsn = id(dongle_sn_text).state;
+          if (dsn.size() != 10) dsn = "BA31302885";
+          resp[0] = 0xA1; resp[1] = 0x1A; resp[2] = 0x05; resp[3] = 0x00;
+          resp[6] = 0x01; resp[7] = 0xC2;
+          memcpy(&resp[8], dsn.data(), 10);
+          uint8_t *m = &resp[20];
+          uint8_t db = static_cast<uint8_t>(vc * 2);
+          m[0] = 0x01; m[1] = static_cast<uint8_t>(fn);
+          memset(&m[2], '0', 10);
+          memcpy(&m[2], id(lux_inv_sn).data(), std::min<size_t>(id(lux_inv_sn).size(), 10));
+          m[12] = sr & 0xFF; m[13] = (sr >> 8) & 0xFF; m[14] = db;
+          for (int k = 0; k < vc; k++) {
+            uint16_t v = 0, r = static_cast<uint16_t>(sr + k);
+            if (fn == 0x04) {
+              if (r < 400 && id(lux_in).size() == 400) v = id(lux_in)[r];
+              else if (r >= 5000 && r < 5127 && id(lux_ext5000).size() == 127) v = id(lux_ext5000)[r - 5000];
+            } else if (r < 240 && id(lux_hold).size() == 240) {
+              v = id(lux_hold)[r];
+            }
+            m[15 + k * 2] = v & 0xFF;
+            m[15 + k * 2 + 1] = v >> 8;
+          }
+          size_t ml = 15 + db;
+          uint16_t c = 0xFFFF;
+          for (size_t i = 0; i < ml; i++) {
+            c ^= m[i];
+            for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+          }
+          m[ml] = c & 0xFF; m[ml + 1] = c >> 8;
+          ml += 2;
+          uint16_t rfl = static_cast<uint16_t>(ml + 14);
+          resp[4] = rfl & 0xFF; resp[5] = rfl >> 8;
+          resp[18] = ml & 0xFF; resp[19] = ml >> 8;
+          size_t total = ml + 20, sent = 0;
+          int retries = 0;
+          while (sent < total) {
+            int w = send(fd, resp + sent, total - sent, 0);
+            if (w > 0) { sent += w; retries = 0; continue; }
+            if (w < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) && ++retries <= 5) {
+              delay_microseconds_safe(1000);
+              continue;
+            }
+            break;
+          }
+  - id: lux_send_read
+    parameters:
+      func: int
+      start_reg: int
+      count: int
+    then:
+      - lambda: |-
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          id(lux_pending_func) = func;
+          id(lux_pending_reg) = start_reg;
+          id(lux_pending_cnt) = count;
+          id(rs485_dir).turn_on();
+          delay_microseconds_safe(200);
+          if (id(lux_active_proto) == 1) {
+            uint8_t f[8];
+            f[0] = 0x01;
+            f[1] = static_cast<uint8_t>(func);
+            f[2] = static_cast<uint8_t>((start_reg >> 8) & 0xFF);
+            f[3] = static_cast<uint8_t>(start_reg & 0xFF);
+            f[4] = static_cast<uint8_t>((count >> 8) & 0xFF);
+            f[5] = static_cast<uint8_t>(count & 0xFF);
+            uint16_t c = crc16(f, 6);
+            f[6] = c & 0xFF;
+            f[7] = c >> 8;
+            id(uart_modbus).write_array(f, 8);
+          } else {
+            uint8_t f[18]{0};
+            f[0] = 0x00;
+            f[1] = static_cast<uint8_t>(func);
+            memcpy(&f[2], "0000000000", 10);
+            f[12] = start_reg & 0xFF;
+            f[13] = (start_reg >> 8) & 0xFF;
+            f[14] = count & 0xFF;
+            f[15] = (count >> 8) & 0xFF;
+            uint16_t c = crc16(f, 16);
+            f[16] = c & 0xFF;
+            f[17] = c >> 8;
+            id(uart_modbus).write_array(f, 18);
+          }
+          id(uart_modbus).flush();
+          delay_microseconds_safe(200);
+          id(rs485_dir).turn_off();
+          id(lux_last_tx_ms) = millis();
+
+  - id: lux_write_single
+    parameters:
+      reg: int
+      val: int
+    then:
+      - lambda: |-
+          if (reg < 0 || reg >= 240) return;
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          if (id(lux_hold).size() == 240) {
+            id(lux_hold)[reg] = static_cast<uint16_t>(val);
+            id(lux_hold_dirty_mask) |= (1U << (reg / 40));
+          }
+          uint32_t since_tx = millis() - id(lux_last_tx_ms);
+          if (since_tx < 80) delay_microseconds_safe((80 - since_tx) * 1000);
+          id(rs485_dir).turn_on();
+          delay_microseconds_safe(200);
+          if (id(lux_active_proto) == 1) {
+            uint8_t f[8];
+            f[0] = 0x01;
+            f[1] = 0x06;
+            f[2] = (reg >> 8) & 0xFF;
+            f[3] = reg & 0xFF;
+            f[4] = (val >> 8) & 0xFF;
+            f[5] = val & 0xFF;
+            uint16_t c = crc16(f, 6);
+            f[6] = c & 0xFF;
+            f[7] = c >> 8;
+            id(uart_modbus).write_array(f, 8);
+          } else {
+            uint8_t f[18]{0};
+            f[0] = 0x00;
+            f[1] = 0x06;
+            memcpy(&f[2], "0000000000", 10);
+            f[12] = reg & 0xFF;
+            f[13] = (reg >> 8) & 0xFF;
+            f[14] = val & 0xFF;
+            f[15] = (val >> 8) & 0xFF;
+            uint16_t c = crc16(f, 16);
+            f[16] = c & 0xFF;
+            f[17] = c >> 8;
+            id(uart_modbus).write_array(f, 18);
+          }
+          id(uart_modbus).flush();
+          delay_microseconds_safe(200);
+          id(rs485_dir).turn_off();
+          id(lux_last_tx_ms) = millis();
+          ESP_LOGI("lux_uart", "Write hold reg %d = %d (0x%04X)", reg, val, val & 0xFFFF);
+
+  - id: lux_write_bit
+    parameters:
+      reg: int
+      bit: int
+      high: bool
+    then:
+      - lambda: |-
+          if (reg < 0 || reg >= 240 || bit < 0 || bit >= 16 || id(lux_hold).size() != 240) return;
+          uint16_t cur = id(lux_hold)[reg];
+          uint16_t next = high ? (cur | (1U << bit)) : (cur & ~(1U << bit));
+          id(lux_write_single).execute(reg, static_cast<int>(next));
+
+  - id: lux_cloud_close
+    parameters:
+      next_state: int
+    then:
+      - lambda: |-
+          if (id(lux_cloud_sock) >= 0) {
+            close(id(lux_cloud_sock));
+            id(lux_cloud_sock) = -1;
+          }
+          if (id(lux_cloud_connected)) {
+            id(lux_cloud_connected) = false;
+            id(lux_cloud_connection_status).publish_state(false);
+          }
+          id(lux_cloud_rx_buf).clear();
+          id(lux_cloud_state) = next_state;
+          if (next_state == 7) id(lux_cloud_backoff) = 30;
+
+  - id: lux_cloud_set_ip
+    parameters:
+      ip: std::string
+    then:
+      - lambda: |-
+          if (ip.size() < 7 || ip.size() > 15) return;
+          if (strncmp(id(lux_server_ip_nvs).data(), ip.c_str(), 15) == 0) return;
+          strncpy(id(lux_server_ip_nvs).data(), ip.c_str(), 15);
+          id(lux_server_ip_nvs)[15] = '\0';
+          id(lux_server_ip_sensor).publish_state(std::string(id(lux_server_ip_nvs).data()));
+          ESP_LOGI("lux_cloud", "Server IP updated -> %s", id(lux_server_ip_nvs).data());
+          id(lux_cloud_close).execute(0);
+
+# ==============================================================================
+# Runtime Loops (UART RX/Poll, LuxCloud TCP:4346, LuxLocal TCP:8000, Sensors/Ctl)
+# ==============================================================================
+interval:
+  # 1. Fast UART RX parser (20ms)
+  - interval: 20ms
+    then:
+      - lambda: |-
+          if (id(lux_in).size() != 400 || id(lux_hold).size() != 240) return;
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          auto mark_online = [&]() {
+            id(lux_last_rx_ms) = millis();
+            if (!id(lux_inv_online)) {
+              id(lux_inv_online) = true;
+              id(ivt_connection_status).publish_state(true);
+              ESP_LOGI("lux_uart", "Inverter ONLINE (proto=%s)", id(lux_active_proto) == 1 ? "modbus" : "dongle");
+            }
+          };
+          auto update_sn = [&](const char *sn10) {
+            for (int i = 0; i < 10; i++) if (sn10[i] < 0x20 || sn10[i] > 0x7E) return;
+            std::string s(sn10, 10);
+            if (s != id(lux_inv_sn)) {
+              id(lux_inv_sn) = s;
+              id(ivt_serial_number).publish_state(s);
+              ESP_LOGI("lux_uart", "Inverter SN: %s", s.c_str());
+            }
+          };
+          auto store_regs = [&](uint8_t func, uint16_t start_reg, uint16_t cnt, const uint8_t *data, bool be) {
+            auto r16 = [&](uint16_t idx) -> uint16_t {
+              return be ? ((uint16_t(data[idx * 2]) << 8) | data[idx * 2 + 1])
+                        : (uint16_t(data[idx * 2]) | (uint16_t(data[idx * 2 + 1]) << 8));
+            };
+            if (func == 0x04) {
+              if (start_reg >= 5000 && start_reg < 5127) {
+                for (uint16_t i = 0; i < cnt && (start_reg - 5000 + i) < 127; i++) {
+                  uint16_t v = r16(i);
+                  id(lux_ext5000)[start_reg - 5000 + i] = v;
+                  if (v != 0) id(lux_has_ext5000) = true;
+                }
+                return;
+              }
+              if (start_reg + cnt > 400) return;
+              for (uint16_t i = 0; i < cnt; i++) id(lux_in)[start_reg + i] = r16(i);
+              if (cnt == 40 && (start_reg % 40) == 0 && (start_reg / 40) < 10) {
+                uint16_t bit = 1U << (start_reg / 40);
+                id(lux_in_valid_mask) |= bit;
+                id(lux_in_dirty_mask) |= bit;
+              }
+            } else if (func == 0x03) {
+              if (start_reg + cnt > 240) return;
+              for (uint16_t i = 0; i < cnt; i++) id(lux_hold)[start_reg + i] = r16(i);
+              if (cnt == 40 && (start_reg % 40) == 0 && (start_reg / 40) < 6) {
+                uint16_t bit = 1U << (start_reg / 40);
+                id(lux_hold_valid_mask) |= bit;
+                id(lux_hold_dirty_mask) |= bit;
+              }
+            }
+          };
+
+          auto &rx = id(lux_uart_rx_buf);
+          int guard = 96;
+          while (guard-- > 0 && id(uart_modbus).available() > 0) {
+            uint8_t b = 0;
+            if (!id(uart_modbus).read_byte(&b)) break;
+            rx.push_back(b);
+            if (rx.size() > 160) { rx.clear(); continue; }
+
+            if (id(lux_active_proto) == 1) {
+              // Standard 8-byte Modbus RTU slave 1
+              while (rx.size() >= 2 && !(rx[0] == 0x01 && (rx[1] == 0x03 || rx[1] == 0x04 || rx[1] == 0x06 || rx[1] == 0x10))) {
+                rx.erase(rx.begin());
+              }
+              if (rx.size() < 5) continue;
+              uint8_t fn = rx[1];
+              if (fn == 0x03 || fn == 0x04) {
+                uint8_t bc = rx[2];
+                if (bc == 0 || bc > 80 || (bc & 1)) { rx.erase(rx.begin()); continue; }
+                size_t need = bc + 5;
+                if (rx.size() < need) continue;
+                uint16_t rc = rx[need - 2] | (uint16_t(rx[need - 1]) << 8);
+                if (rc != crc16(rx.data(), need - 2)) { rx.erase(rx.begin()); continue; }
+                if (fn == id(lux_pending_func) && (bc / 2) == id(lux_pending_cnt)) {
+                  mark_online();
+                  store_regs(fn, id(lux_pending_reg), id(lux_pending_cnt), &rx[3], true);
+                  if (fn == 0x04 && id(lux_pending_reg) <= 115 && (id(lux_pending_reg) + id(lux_pending_cnt)) >= 120) {
+                    char sn[10];
+                    for (int i = 0; i < 5; i++) {
+                      uint16_t w = id(lux_in)[115 + i];
+                      sn[i * 2] = static_cast<char>(w & 0xFF);
+                      sn[i * 2 + 1] = static_cast<char>((w >> 8) & 0xFF);
+                    }
+                    update_sn(sn);
+                  }
+                }
+                rx.erase(rx.begin(), rx.begin() + need);
+              } else if (rx.size() >= 8) {
+                uint16_t rc = rx[6] | (uint16_t(rx[7]) << 8);
+                if (rc == crc16(rx.data(), 6)) { mark_online(); rx.erase(rx.begin(), rx.begin() + 8); }
+                else { rx.erase(rx.begin()); }
+              }
+            } else {
+              // 18-byte LuxPower Dongle protocol
+              while (rx.size() >= 2 && !(rx[0] == 0x01 && (rx[1] == 0x03 || rx[1] == 0x04 || rx[1] == 0x06 || rx[1] == 0x10))) {
+                rx.erase(rx.begin());
+              }
+              if (rx.size() < 18) continue;
+              uint8_t fn = rx[1];
+              if (fn == 0x03 || fn == 0x04) {
+                uint8_t dl = rx[14];
+                if (dl == 0 || dl > 80 || (dl & 1)) { rx.erase(rx.begin()); continue; }
+                size_t need = dl + 17;
+                if (rx.size() < need) continue;
+                uint16_t rc = rx[need - 2] | (uint16_t(rx[need - 1]) << 8);
+                if (rc != crc16(rx.data(), need - 2)) { rx.erase(rx.begin()); continue; }
+                update_sn(reinterpret_cast<const char *>(&rx[2]));
+                mark_online();
+                uint16_t sr = rx[12] | (uint16_t(rx[13]) << 8);
+                store_regs(fn, sr, dl / 2, &rx[15], false);
+                rx.erase(rx.begin(), rx.begin() + need);
+              } else {
+                uint16_t rc = rx[16] | (uint16_t(rx[17]) << 8);
+                if (rc == crc16(rx.data(), 16)) {
+                  update_sn(reinterpret_cast<const char *>(&rx[2]));
+                  mark_online();
+                  rx.erase(rx.begin(), rx.begin() + 18);
+                } else { rx.erase(rx.begin()); }
+              }
+            }
+          }
+
+  # 2. UART Polling Scheduler + Auto-Detect (1s)
+  - interval: 1s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          if (id(lux_inv_online) && (now - id(lux_last_rx_ms) > 50000)) {
+            id(lux_inv_online) = false;
+            id(ivt_connection_status).publish_state(false);
+            ESP_LOGW("lux_uart", "Inverter OFFLINE (50s timeout)");
+          }
+          // Auto-toggle between Modbus RTU (1) and Dongle 18-byte (0) every 8s when offline
+          if (!id(lux_inv_online) && (now - id(lux_proto_switch_ms) >= 8000)) {
+            id(lux_proto_switch_ms) = now;
+            id(lux_active_proto) = (id(lux_active_proto) == 1) ? 0 : 1;
+            id(lux_uart_rx_buf).clear();
+            ESP_LOGI("lux_uart", "Auto-detect switching UART protocol -> %s",
+                     id(lux_active_proto) == 1 ? "modbus (8-byte RTU)" : "dongle (18-byte)");
+          }
+          // Pause polling briefly after any write so inverter finishes EEPROM commit
+          if (now - id(lux_last_tx_ms) < 250) return;
+          // Priority 1: populate initial core input/hold banks
+          for (int b = 0; b < 5; b++) {
+            if ((id(lux_in_valid_mask) & (1U << b)) == 0) {
+              id(lux_send_read).execute(4, b * 40, 40);
+              return;
+            }
+          }
+          for (int b = 0; b < 5; b++) {
+            if ((id(lux_hold_valid_mask) & (1U << b)) == 0) {
+              id(lux_send_read).execute(3, b * 40, 40);
+              return;
+            }
+          }
+          // Priority 2: refresh real-time bank 0 every 3s
+          if (now - id(lux_fast_poll_ms) >= 3000) {
+            id(lux_fast_poll_ms) = now;
+            id(lux_send_read).execute(4, 0, 40);
+            return;
+          }
+          // Priority 3: round-robin remaining banks
+          static constexpr int kSched[][3] = {
+            {4, 40, 40}, {4, 80, 40}, {4, 120, 40}, {4, 160, 40},
+            {4, 200, 40}, {4, 240, 40}, {4, 280, 40}, {4, 320, 40}, {4, 360, 40},
+            {4, 5000, 40}, {4, 5040, 40}, {4, 5080, 40}, {4, 5120, 7},
+            {3, 0, 40}, {3, 40, 40}, {3, 80, 40}, {3, 120, 40}, {3, 160, 40}, {3, 200, 40},
+          };
+          int n = sizeof(kSched) / sizeof(kSched[0]);
+          int idx = id(lux_slow_step) % n;
+          id(lux_slow_step) = (idx + 1) % n;
+          id(lux_send_read).execute(kSched[idx][0], kSched[idx][1], kSched[idx][2]);
+
+  # 3. LuxCloud TCP:4346 State Machine (1s)
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          auto get_dsn = [&]() -> std::string {
+            std::string s = id(dongle_sn_text).state;
+            if (s.size() != 10) s = "BA31302885";
+            return s;
+          };
+          auto build_c2 = [&](uint8_t fn, uint16_t sr, uint16_t cnt, uint8_t *out) -> size_t {
+            std::string dsn = get_dsn();
+            out[0] = 0xA1; out[1] = 0x1A; out[2] = 0x05; out[3] = 0x00;
+            out[6] = 0x01; out[7] = 0xC2;
+            memcpy(&out[8], dsn.data(), 10);
+            uint8_t *m = &out[20];
+            uint8_t db = static_cast<uint8_t>(cnt * 2);
+            m[0] = 0x01; m[1] = fn;
+            memcpy(&m[2], id(lux_inv_sn).c_str(), 10);
+            m[12] = sr & 0xFF; m[13] = sr >> 8; m[14] = db;
+            for (uint16_t i = 0; i < cnt; i++) {
+              uint16_t v = 0;
+              uint16_t r = sr + i;
+              if (fn == 0x04) {
+                if (r < 400 && id(lux_in).size() == 400) v = id(lux_in)[r];
+                else if (r >= 5000 && r < 5127 && id(lux_ext5000).size() == 127) v = id(lux_ext5000)[r - 5000];
+              } else if (fn == 0x03 && r < 240 && id(lux_hold).size() == 240) {
+                v = id(lux_hold)[r];
+              }
+              m[15 + i * 2] = v & 0xFF;
+              m[15 + i * 2 + 1] = v >> 8;
+            }
+            size_t mlen = 15 + db;
+            uint16_t c = crc16(m, mlen);
+            m[mlen] = c & 0xFF; m[mlen + 1] = c >> 8;
+            mlen += 2;
+            uint16_t flen = static_cast<uint16_t>(mlen + 14);
+            out[4] = flen & 0xFF; out[5] = flen >> 8;
+            out[18] = mlen & 0xFF; out[19] = mlen >> 8;
+            return mlen + 20;
+          };
+
+          if (!id(sw_send_luxcloud).state) {
+            if (id(lux_cloud_sock) >= 0) id(lux_cloud_close).execute(0);
+            if (id(lux_cloud_connected)) {
+              id(lux_cloud_connected) = false;
+              id(lux_cloud_connection_status).publish_state(false);
+            }
+            return;
+          }
+
+          bool ready = ((id(lux_in_valid_mask) & 0x0007) == 0x0007) &&
+                       ((id(lux_hold_valid_mask) & 0x0001) == 0x0001) &&
+                       (id(lux_inv_sn) != "0000000000");
+          if (!ready && id(lux_cloud_state) != 7) return;
+
+          uint8_t pkt[320]{0};
+          switch (id(lux_cloud_state)) {
+            case 0: {
+              if (!network::is_connected()) return;
+              id(lux_cloud_state) = 1;
+              break;
+            }
+            case 1: {
+              int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+              if (fd < 0) { id(lux_cloud_state) = 7; id(lux_cloud_backoff) = 30; return; }
+              int fl = fcntl(fd, F_GETFL, 0);
+              if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+              int one = 1;
+              setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+              setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+              #ifdef TCP_KEEPIDLE
+              int kidle = 60, kintvl = 15, kcnt = 4;
+              setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kidle, sizeof(kidle));
+              setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kintvl, sizeof(kintvl));
+              setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcnt, sizeof(kcnt));
+              #endif
+              struct sockaddr_in sa {};
+              sa.sin_family = AF_INET;
+              sa.sin_port = htons(4346);
+              if (inet_pton(AF_INET, id(lux_server_ip_nvs).data(), &sa.sin_addr) != 1) {
+                close(fd);
+                id(lux_cloud_state) = 7;
+                id(lux_cloud_backoff) = 30;
+                return;
+              }
+              int rc = connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa));
+              if (rc < 0 && errno != EINPROGRESS) {
+                close(fd);
+                id(lux_cloud_state) = 7;
+                id(lux_cloud_backoff) = 30;
+                return;
+              }
+              id(lux_cloud_sock) = fd;
+              id(lux_cloud_rx_buf).clear();
+              id(lux_cloud_conn_start_ms) = millis();
+              id(lux_cloud_state) = 8;
+              ESP_LOGI("lux_cloud", "Connecting %s:4346 (SN=%s)...", id(lux_server_ip_nvs).data(), get_dsn().c_str());
+              break;
+            }
+            case 8: {
+              int fd = id(lux_cloud_sock);
+              if (fd < 0) { id(lux_cloud_state) = 7; return; }
+              fd_set wfds; FD_ZERO(&wfds); FD_SET(fd, &wfds);
+              struct timeval tv {0, 0};
+              if (::select(fd + 1, nullptr, &wfds, nullptr, &tv) > 0 && FD_ISSET(fd, &wfds)) {
+                int err = 0; socklen_t el = sizeof(err);
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
+                if (err == 0) {
+                  ESP_LOGI("lux_cloud", "Connected to LuxCloud %s:4346", id(lux_server_ip_nvs).data());
+                  id(lux_cloud_last_rx_ms) = millis();
+                  id(lux_cloud_state) = 2;
+                  return;
+                }
+                ESP_LOGW("lux_cloud", "TCP connect error %d", err);
+                id(lux_cloud_close).execute(7);
+                return;
+              }
+              if (millis() - id(lux_cloud_conn_start_ms) > 10000) {
+                ESP_LOGW("lux_cloud", "TCP connect timeout");
+                id(lux_cloud_close).execute(7);
+              }
+              break;
+            }
+            case 2: {
+              id(lux_cloud_last_push_ms) = millis();
+              std::string dsn = get_dsn();
+              pkt[0] = 0xA1; pkt[1] = 0x1A; pkt[2] = 0x05; pkt[3] = 0x00;
+              pkt[4] = 13; pkt[5] = 0x00; pkt[6] = 0x01; pkt[7] = 0xC1;
+              memcpy(&pkt[8], dsn.data(), 10); pkt[18] = 0x00;
+              if (send(id(lux_cloud_sock), pkt, 19, 0) < 0) { id(lux_cloud_close).execute(7); return; }
+              id(lux_cloud_state) = 3;
+              break;
+            }
+            case 3: {
+              size_t n = build_c2(0x04, 0, 127, pkt);
+              if (send(id(lux_cloud_sock), pkt, n, 0) < 0) { id(lux_cloud_close).execute(7); return; }
+              id(lux_cloud_state) = 4;
+              break;
+            }
+            case 4: {
+              size_t n = build_c2(0x04, 127, 127, pkt);
+              if (send(id(lux_cloud_sock), pkt, n, 0) < 0) { id(lux_cloud_close).execute(7); return; }
+              id(lux_cloud_state) = 5;
+              break;
+            }
+            case 5: {
+              size_t n = build_c2(0x04, 254, 127, pkt);
+              if (send(id(lux_cloud_sock), pkt, n, 0) < 0) { id(lux_cloud_close).execute(7); return; }
+              if (!id(lux_cloud_connected)) {
+                id(lux_cloud_connected) = true;
+                id(lux_cloud_connection_status).publish_state(true);
+              }
+              id(lux_cloud_state) = 9;
+              break;
+            }
+            case 9: {
+              if (id(lux_has_ext5000)) {
+                size_t n = build_c2(0x04, 5000, 127, pkt);
+                if (send(id(lux_cloud_sock), pkt, n, 0) < 0) { id(lux_cloud_close).execute(7); return; }
+              }
+              id(lux_cloud_state) = 6;
+              break;
+            }
+            case 6: {
+              if (millis() - id(lux_cloud_last_push_ms) >= 180000) id(lux_cloud_state) = 2;
+              break;
+            }
+            case 7: {
+              if (--id(lux_cloud_backoff) <= 0) { id(lux_cloud_backoff) = 30; id(lux_cloud_state) = 0; }
+              break;
+            }
+          }
+
+  # 4. LuxCloud RX handler (50ms)
+  - interval: 50ms
+    then:
+      - lambda: |-
+          int fd = id(lux_cloud_sock);
+          if (fd < 0 || id(lux_cloud_state) == 8) return;
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          auto get_dsn = [&]() -> std::string {
+            std::string s = id(dongle_sn_text).state;
+            return s.size() == 10 ? s : std::string("BA31302885");
+          };
+
+          uint8_t tmp[256];
+          int n = recv(fd, tmp, sizeof(tmp), 0);
+          if (n == 0) {
+            ESP_LOGW("lux_cloud", "Server closed socket");
+            id(lux_cloud_close).execute(0);
+            return;
+          }
+          if (n < 0) {
+            if (errno != EWOULDBLOCK && errno != EAGAIN) id(lux_cloud_close).execute(7);
+            return;
+          }
+
+          auto &rx = id(lux_cloud_rx_buf);
+          for (int i = 0; i < n; i++) {
+            rx.push_back(tmp[i]);
+            if (rx.size() > 200) { rx.clear(); continue; }
+            while (rx.size() >= 2 && !(rx[0] == 0xA1 && rx[1] == 0x1A)) rx.erase(rx.begin());
+            if (rx.size() < 19) continue;
+            uint16_t flen = rx[4] | (uint16_t(rx[5]) << 8);
+            size_t total = flen + 6;
+            if (total > 200) { rx.clear(); continue; }
+            if (rx.size() < total) continue;
+
+            uint8_t *pkt = rx.data();
+            uint8_t tf = pkt[7];
+            id(lux_cloud_last_rx_ms) = millis();
+            if (!id(lux_cloud_connected)) {
+              id(lux_cloud_connected) = true;
+              id(lux_cloud_connection_status).publish_state(true);
+            }
+            if (tf == 0xC4 && !id(sw_fixed_luxcloud).state && total > 23 && pkt[21] == 0x00) {
+              size_t end = 22;
+              while (end < total && pkt[end] != ',' && (end - 22) < 15) end++;
+              if (end < total && pkt[end] == ',' && (end - 22) >= 7) {
+                std::string nip(reinterpret_cast<const char *>(&pkt[22]), end - 22);
+                rx.erase(rx.begin(), rx.begin() + total);
+                id(lux_cloud_set_ip).execute(nip);
+                return;
+              }
+            } else if (tf == 0xC2 && total >= 38) {
+              uint8_t fn = pkt[21];
+              uint16_t sr = pkt[32] | (uint16_t(pkt[33]) << 8);
+              uint16_t vc = pkt[34] | (uint16_t(pkt[35]) << 8);
+              if ((fn == 0x03 || fn == 0x04) && vc > 0 && vc <= 127) {
+                id(lux_send_c2_read).execute(fd, fn, sr, vc);
+              } else if (fn == 0x06) {
+                uint16_t rx_crc = pkt[36] | (uint16_t(pkt[37]) << 8);
+                if (crc16(&pkt[20], 16) == rx_crc) {
+                  pkt[20] = 0x01;
+                  memset(&pkt[22], '0', 10);
+                  memcpy(&pkt[22], id(lux_inv_sn).data(), std::min<size_t>(id(lux_inv_sn).size(), 10));
+                  uint16_t c = crc16(&pkt[20], 16);
+                  pkt[36] = c & 0xFF; pkt[37] = c >> 8;
+                  send(fd, pkt, total, 0);
+                  id(lux_write_single).execute(sr, vc);
+                }
+              } else if (fn == 0x10 && vc > 0 && vc <= 40 && (37 + vc * 2 + 2) <= total) {
+                size_t mlen = 17 + vc * 2;
+                uint16_t rx_crc = pkt[20 + mlen] | (uint16_t(pkt[21 + mlen]) << 8);
+                if (crc16(&pkt[20], mlen) == rx_crc) {
+                  uint8_t f[100]{0}; size_t fl = 0;
+                  if (id(lux_active_proto) == 1) {
+                    f[0] = 0x01; f[1] = 0x10; f[2] = sr >> 8; f[3] = sr & 0xFF; f[4] = vc >> 8; f[5] = vc & 0xFF; f[6] = vc * 2;
+                    for (uint16_t k = 0; k < vc; k++) { uint16_t w = pkt[37 + k * 2] | (uint16_t(pkt[37 + k * 2 + 1]) << 8); if (sr + k < 240 && id(lux_hold).size() == 240) { id(lux_hold)[sr + k] = w; id(lux_hold_dirty_mask) |= (1U << ((sr + k) / 40)); } f[7 + k * 2] = w >> 8; f[8 + k * 2] = w & 0xFF; }
+                    fl = 7 + vc * 2;
+                  } else {
+                    f[0] = 0x00; f[1] = 0x10; memcpy(&f[2], "0000000000", 10); f[12] = sr & 0xFF; f[13] = sr >> 8; f[14] = vc & 0xFF; f[15] = vc >> 8; f[16] = vc * 2;
+                    for (uint16_t k = 0; k < vc; k++) { uint16_t w = pkt[37 + k * 2] | (uint16_t(pkt[37 + k * 2 + 1]) << 8); if (sr + k < 240 && id(lux_hold).size() == 240) { id(lux_hold)[sr + k] = w; id(lux_hold_dirty_mask) |= (1U << ((sr + k) / 40)); } f[17 + k * 2] = w & 0xFF; f[18 + k * 2] = w >> 8; }
+                    fl = 17 + vc * 2;
+                  }
+                  uint16_t wc = crc16(f, fl); f[fl] = wc & 0xFF; f[fl + 1] = wc >> 8;
+                  uint32_t since_tx = millis() - id(lux_last_tx_ms);
+                  if (since_tx < 80) delay_microseconds_safe((80 - since_tx) * 1000);
+                  id(rs485_dir).turn_on(); delay_microseconds_safe(200); id(uart_modbus).write_array(f, fl + 2); id(uart_modbus).flush(); delay_microseconds_safe(200); id(rs485_dir).turn_off();
+                  id(lux_last_tx_ms) = millis();
+                  ESP_LOGI("lux_uart", "Write multi 0x10 reg=%u cnt=%u (proto=%s)", sr, vc, id(lux_active_proto) == 1 ? "modbus" : "dongle");
+                  pkt[20] = 0x01; memset(&pkt[22], '0', 10); memcpy(&pkt[22], id(lux_inv_sn).data(), std::min<size_t>(id(lux_inv_sn).size(), 10)); pkt[4] = 32; pkt[5] = 0; pkt[18] = 18; pkt[19] = 0;
+                  uint16_t c = crc16(&pkt[20], 16);
+                  pkt[36] = c & 0xFF; pkt[37] = c >> 8;
+                  send(fd, pkt, 38, 0);
+                }
+              }
+            }
+            rx.erase(rx.begin(), rx.begin() + total);
+          }
+
+  # 5. LuxLocal TCP:8000 Server (1s start/keepalive + 50ms client handler)
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!network::is_connected()) return;
+          if (id(lux_local_listen_fd) >= 0) return;
+          int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+          if (fd < 0) return;
+          int opt = 1;
+          setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+          int fl = fcntl(fd, F_GETFL, 0);
+          if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+          struct sockaddr_in sa {};
+          sa.sin_family = AF_INET;
+          sa.sin_addr.s_addr = htonl(INADDR_ANY);
+          sa.sin_port = htons(8000);
+          if (bind(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) < 0 || listen(fd, 4) < 0) {
+            close(fd);
+            return;
+          }
+          id(lux_local_listen_fd) = fd;
+          ESP_LOGI("lux_local", "Listening on TCP port 8000");
+
+  - interval: 50ms
+    then:
+      - lambda: |-
+          int lfd = id(lux_local_listen_fd);
+          if (lfd < 0) return;
+          auto &fds = id(lux_local_fds);
+          auto &lrx = id(lux_local_last_rx);
+          auto &bufs = id(lux_local_rx_bufs);
+          auto drop = [&](size_t idx) {
+            if (fds[idx] >= 0) close(fds[idx]);
+            fds.erase(fds.begin() + idx);
+            lrx.erase(lrx.begin() + idx);
+            bufs.erase(bufs.begin() + idx);
+            id(lux_local_clients).publish_state(fds.size());
+          };
+          uint32_t now = millis();
+          struct sockaddr_in ca {}; socklen_t cl = sizeof(ca);
+          int cfd = accept(lfd, reinterpret_cast<struct sockaddr *>(&ca), &cl);
+          if (cfd >= 0) {
+            if (fds.size() >= 4) {
+              size_t old = 0;
+              for (size_t i = 1; i < lrx.size(); i++) {
+                if ((now - lrx[i]) > (now - lrx[old])) old = i;
+              }
+              drop(old);
+            }
+            int fl = fcntl(cfd, F_GETFL, 0);
+            if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+            fds.push_back(cfd);
+            lrx.push_back(now);
+            bufs.emplace_back();
+            id(lux_local_clients).publish_state(fds.size());
+          }
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? ((c >> 1) ^ 0xA001) : (c >> 1);
+            }
+            return c;
+          };
+          for (size_t i = 0; i < fds.size();) {
+            uint8_t tmp[128];
+            int n = recv(fds[i], tmp, sizeof(tmp), 0);
+            if (n > 0) {
+              lrx[i] = now;
+              auto &rx = bufs[i];
+              for (int j = 0; j < n; j++) {
+                rx.push_back(tmp[j]);
+                if (rx.size() > 200) { rx.clear(); continue; }
+                while (rx.size() >= 2 && !(rx[0] == 0xA1 && rx[1] == 0x1A)) rx.erase(rx.begin());
+                if (rx.size() < 19) continue;
+                uint16_t flen = rx[4] | (uint16_t(rx[5]) << 8);
+                size_t total = flen + 6;
+                if (total > 200) { rx.clear(); continue; }
+                if (rx.size() < total) continue;
+                uint8_t *pkt = rx.data();
+                if (pkt[7] == 0xC1) {
+                  send(fds[i], pkt, total, 0);
+                } else if (pkt[7] == 0xC2 && total >= 38) {
+                  uint8_t fn = pkt[21];
+                  uint16_t sr = pkt[32] | (uint16_t(pkt[33]) << 8);
+                  uint16_t vc = pkt[34] | (uint16_t(pkt[35]) << 8);
+                  if ((fn == 0x03 || fn == 0x04) && vc > 0 && vc <= 127) {
+                    id(lux_send_c2_read).execute(fds[i], fn, sr, vc);
+                  } else if (fn == 0x06) {
+                    uint16_t rx_crc = pkt[36] | (uint16_t(pkt[37]) << 8);
+                    if (crc16(&pkt[20], 16) == rx_crc) {
+                      pkt[20] = 0x01;
+                      memset(&pkt[22], '0', 10);
+                      memcpy(&pkt[22], id(lux_inv_sn).data(), std::min<size_t>(id(lux_inv_sn).size(), 10));
+                      uint16_t c = crc16(&pkt[20], 16);
+                      pkt[36] = c & 0xFF; pkt[37] = c >> 8;
+                      send(fds[i], pkt, total, 0);
+                      id(lux_write_single).execute(sr, vc);
+                    }
+                  } else if (fn == 0x10 && vc > 0 && vc <= 40 && (37 + vc * 2 + 2) <= total) {
+                    size_t mlen = 17 + vc * 2;
+                    uint16_t rx_crc = pkt[20 + mlen] | (uint16_t(pkt[21 + mlen]) << 8);
+                    if (crc16(&pkt[20], mlen) == rx_crc) {
+                      uint8_t f[100]{0}; size_t fl = 0;
+                      if (id(lux_active_proto) == 1) {
+                        f[0] = 0x01; f[1] = 0x10; f[2] = sr >> 8; f[3] = sr & 0xFF; f[4] = vc >> 8; f[5] = vc & 0xFF; f[6] = vc * 2;
+                        for (uint16_t k = 0; k < vc; k++) { uint16_t w = pkt[37 + k * 2] | (uint16_t(pkt[37 + k * 2 + 1]) << 8); if (sr + k < 240 && id(lux_hold).size() == 240) { id(lux_hold)[sr + k] = w; id(lux_hold_dirty_mask) |= (1U << ((sr + k) / 40)); } f[7 + k * 2] = w >> 8; f[8 + k * 2] = w & 0xFF; }
+                        fl = 7 + vc * 2;
+                      } else {
+                        f[0] = 0x00; f[1] = 0x10; memcpy(&f[2], "0000000000", 10); f[12] = sr & 0xFF; f[13] = sr >> 8; f[14] = vc & 0xFF; f[15] = vc >> 8; f[16] = vc * 2;
+                        for (uint16_t k = 0; k < vc; k++) { uint16_t w = pkt[37 + k * 2] | (uint16_t(pkt[37 + k * 2 + 1]) << 8); if (sr + k < 240 && id(lux_hold).size() == 240) { id(lux_hold)[sr + k] = w; id(lux_hold_dirty_mask) |= (1U << ((sr + k) / 40)); } f[17 + k * 2] = w & 0xFF; f[18 + k * 2] = w >> 8; }
+                        fl = 17 + vc * 2;
+                      }
+                      uint16_t wc = crc16(f, fl); f[fl] = wc & 0xFF; f[fl + 1] = wc >> 8;
+                      uint32_t since_tx = millis() - id(lux_last_tx_ms);
+                      if (since_tx < 80) delay_microseconds_safe((80 - since_tx) * 1000);
+                      id(rs485_dir).turn_on(); delay_microseconds_safe(200); id(uart_modbus).write_array(f, fl + 2); id(uart_modbus).flush(); delay_microseconds_safe(200); id(rs485_dir).turn_off();
+                      id(lux_last_tx_ms) = millis();
+                      ESP_LOGI("lux_uart", "Write multi 0x10 reg=%u cnt=%u (proto=%s)", sr, vc, id(lux_active_proto) == 1 ? "modbus" : "dongle");
+                      pkt[20] = 0x01; memset(&pkt[22], '0', 10); memcpy(&pkt[22], id(lux_inv_sn).data(), std::min<size_t>(id(lux_inv_sn).size(), 10)); pkt[4] = 32; pkt[5] = 0; pkt[18] = 18; pkt[19] = 0;
+                      uint16_t c = crc16(&pkt[20], 16);
+                      pkt[36] = c & 0xFF; pkt[37] = c >> 8;
+                      send(fds[i], pkt, 38, 0);
+                    }
+                  }
+                }
+                rx.erase(rx.begin(), rx.begin() + total);
+              }
+              i++;
+            } else if (n == 0 || (errno != EWOULDBLOCK && errno != EAGAIN) || (now - lrx[i] > 120000)) {
+              drop(i);
+            } else {
+              i++;
+            }
+          }
+
+  # 6. Staggered Sensor Publisher (250ms, change-only + 5m heartbeat, ~85% less MQTT/CPU)
+  - interval: 250ms
+    then:
+      - lambda: |-
+          if (id(lux_in).size() != 400) return;
+          uint32_t now = millis();
+          if (now - id(lux_sens_hb_ms) >= 300000) {
+            id(lux_sens_hb_ms) = now;
+            id(lux_sens_force) = 0x03;
+          }
+          auto u16 = [&](int r) -> uint16_t { return id(lux_in)[r]; };
+          auto u32 = [&](int r) -> uint32_t { return uint32_t(id(lux_in)[r]) | (uint32_t(id(lux_in)[r + 1]) << 16); };
+
+          if (id(lux_in_dirty_mask) & 0x0002) {
+            bool force = (id(lux_sens_force) & 0x02) != 0;
+            auto pub = [&](sensor::Sensor *s, float v, float eps = 0.005f) {
+              if (force || !s->has_state() || std::fabs(s->state - v) >= eps) s->publish_state(v);
+            };
+            int st = id(lux_sens_step1)++;
+            if (st == 0) {
+              uint32_t p1 = u32(40), p2 = u32(42), p3 = u32(44);
+              pub(id(s_pv1_total), p1 / 10.0f);
+              pub(id(s_pv2_total), p2 / 10.0f);
+              pub(id(s_pv3_total), p3 / 10.0f);
+              pub(id(s_pv_total), (p1 + p2 + p3) / 10.0f);
+            } else if (st == 1) {
+              pub(id(s_ac_temp), static_cast<int16_t>(u16(65)), 0.5f);
+              pub(id(s_dc_temp), static_cast<int16_t>(u16(66)), 0.5f);
+              pub(id(s_battery_temp), static_cast<int16_t>(u16(67)), 0.5f);
+            } else if (st == 2) {
+              pub(id(s_batt_chg_total), u32(50) / 10.0f);
+              pub(id(s_batt_dis_total), u32(52) / 10.0f);
+              pub(id(s_grid_exp_total), u32(56) / 10.0f);
+              pub(id(s_grid_imp_total), u32(58) / 10.0f);
+            } else {
+              double lt = (u32(58) / 10.0) - (u32(48) / 10.0) + (u32(54) / 10.0) + (u32(46) / 10.0) - (u32(56) / 10.0);
+              pub(id(s_load_total), lt < 0 ? 0.0f : static_cast<float>(lt));
+              id(lux_sens_step1) = 0;
+              id(lux_in_dirty_mask) &= ~0x0002;
+              id(lux_sens_force) &= ~0x02;
+            }
+            return;
+          }
+
+          if (id(lux_in_dirty_mask) & 0x0001) {
+            bool force = (id(lux_sens_force) & 0x01) != 0;
+            auto pub = [&](sensor::Sensor *s, float v, float eps = 0.005f) {
+              if (force || !s->has_state() || std::fabs(s->state - v) >= eps) s->publish_state(v);
+            };
+            int st = id(lux_sens_step0)++;
+            if (st == 0) {
+              pub(id(s_pv1_v), u16(1) / 10.0f);
+              pub(id(s_pv2_v), u16(2) / 10.0f);
+              pub(id(s_pv3_v), u16(3) / 10.0f);
+              pub(id(s_pv1_i), u16(1) ? (u16(7) * 10.0f) / u16(1) : 0.0f);
+              pub(id(s_pv2_i), u16(2) ? (u16(8) * 10.0f) / u16(2) : 0.0f);
+              pub(id(s_pv3_i), u16(3) ? (u16(9) * 10.0f) / u16(3) : 0.0f);
+            } else if (st == 1) {
+              pub(id(s_pv1_p), u16(7), 0.5f);
+              pub(id(s_pv2_p), u16(8), 0.5f);
+              pub(id(s_pv3_p), u16(9), 0.5f);
+              pub(id(s_pv_p), u16(7) + u16(8) + u16(9), 0.5f);
+              pub(id(s_pv1_today), u16(28) / 10.0f);
+              pub(id(s_pv2_today), u16(29) / 10.0f);
+              pub(id(s_pv3_today), u16(30) / 10.0f);
+              pub(id(s_pv_today), (u16(28) + u16(29) + u16(30)) / 10.0f);
+            } else if (st == 2) {
+              pub(id(s_grid_v), u16(12) / 10.0f);
+              pub(id(s_grid_f), u16(15) / 100.0f);
+              pub(id(s_grid_p), static_cast<int32_t>(u16(27)) - static_cast<int32_t>(u16(26)), 0.5f);
+              pub(id(s_grid_imp_today), u16(37) / 10.0f);
+              pub(id(s_grid_exp_today), u16(36) / 10.0f);
+            } else if (st == 3) {
+              int32_t pb = static_cast<int32_t>(u16(10)) - static_cast<int32_t>(u16(11));
+              pub(id(s_batt_v), u16(4) / 10.0f);
+              pub(id(s_batt_p), pb, 0.5f);
+              pub(id(s_batt_i), u16(4) ? pb / (u16(4) / 10.0f) : 0.0f);
+              pub(id(s_batt_soc), u16(5) & 0xFF, 0.5f);
+              pub(id(s_batt_dis_today), u16(34) / 10.0f);
+              pub(id(s_batt_chg_today), u16(33) / 10.0f);
+            } else if (st == 4) {
+              int32_t pload = int32_t(u16(16)) + int32_t(u16(27)) - int32_t(u16(17)) + int32_t(u16(24)) - int32_t(u16(26));
+              pub(id(s_load_p), pload, 0.5f);
+              int32_t eload = int32_t(u16(31)) - int32_t(u16(32)) + int32_t(u16(35)) + int32_t(u16(37)) - int32_t(u16(36));
+              pub(id(s_load_today), eload / 10.0f);
+              int32_t eloss = (int32_t(u16(28)) + int32_t(u16(29)) + int32_t(u16(37)) + int32_t(u16(34)) - int32_t(u16(33))) - eload - int32_t(u16(36));
+              pub(id(s_loss_today), eloss / 10.0f);
+              float duse = (int32_t(u16(31)) - int32_t(u16(32)) + int32_t(u16(35)) - int32_t(u16(34)) + int32_t(u16(36))) / 10.0f;
+              pub(id(s_direct_use_today), duse < 0 ? 0.0f : duse);
+              pub(id(s_ivt_rms_i), u16(18) / 100.0f);
+              pub(id(s_ivt_p), u16(16) + u16(24), 0.5f);
+              pub(id(s_ivt_state), u16(0), 0.5f);
+            } else {
+              if (u16(13) > 1000) id(lux_is_3phase) = true;
+              if (id(lux_is_3phase) && (id(lux_in_valid_mask) & (1U << 4))) {
+                float f = u16(15) / 100.0f;
+                int32_t pg1 = int32_t(u16(27)) - int32_t(u16(26));
+                int32_t pg2 = int32_t(u16(186)) - int32_t(u16(184));
+                int32_t pg3 = int32_t(u16(187)) - int32_t(u16(185));
+                pub(id(s_vgrid1), u16(12) / 10.0f);
+                pub(id(s_vgrid2), u16(13) / 10.0f);
+                pub(id(s_vgrid3), u16(14) / 10.0f);
+                pub(id(s_fgrid1), f);
+                pub(id(s_fgrid2), f);
+                pub(id(s_fgrid3), f);
+                pub(id(s_pgrid1), pg1, 0.5f);
+                pub(id(s_pgrid2), pg2, 0.5f);
+                pub(id(s_pgrid3), pg3, 0.5f);
+                pub(id(s_pload1), int32_t(u16(16)) + pg1 - int32_t(u16(17)) + int32_t(u16(24)) + int32_t(u16(153)), 0.5f);
+                pub(id(s_pload2), int32_t(u16(180)) + pg2 - int32_t(u16(182)) + int32_t(u16(129)), 0.5f);
+                pub(id(s_pload3), int32_t(u16(181)) + pg3 - int32_t(u16(183)) + int32_t(u16(130)), 0.5f);
+              }
+              id(lux_sens_step0) = 0;
+              id(lux_in_dirty_mask) &= ~0x0001;
+              id(lux_sens_force) &= ~0x01;
+            }
+            return;
+          }
+
+          id(lux_in_dirty_mask) &= 0x0003;
+
+  # 7. Sync Holding Controls + 60m AC Charge State Machine (2s)
+  - interval: 2s
+    then:
+      - lambda: |-
+          if (id(lux_hold).size() != 240) return;
+          auto h = [&](int r) -> uint16_t { return id(lux_hold)[r]; };
+          auto pub_n = [](number::Number *n, float v, float eps = 0.05f) {
+            if (!n->has_state() || std::fabs(n->state - v) >= eps) n->publish_state(v);
+          };
+          uint16_t dirty = id(lux_hold_dirty_mask);
+          if (dirty & (1U << 1)) {
+            pub_n(id(n_charge_power), h(64), 0.5f);
+            pub_n(id(n_discharge_power), h(65), 0.5f);
+            float ac_kw = h(66) / 10.0f;
+            pub_n(id(n_ac_charge_power), ac_kw > 6.0f ? 6.0f : ac_kw);
+            id(lux_hold_dirty_mask) &= ~(1U << 1);
+          } else if (dirty & (1U << 2)) {
+            pub_n(id(n_charge_voltage), h(99) / 10.0f);
+            pub_n(id(n_cutoff_voltage), h(100) / 10.0f);
+            pub_n(id(n_charge_current), h(101), 0.5f);
+            pub_n(id(n_discharge_current), h(102), 0.5f);
+            pub_n(id(n_eod_soc), h(105), 0.5f);
+            id(lux_hold_dirty_mask) &= ~(1U << 2);
+          } else if (dirty & (1U << 3)) {
+            pub_n(id(n_cutoff_soc), h(125), 0.5f);
+            id(lux_hold_dirty_mask) &= ~(1U << 3);
+          } else if (dirty & (1U << 4)) {
+            pub_n(id(n_ac_charge_batt_current), h(168), 0.5f);
+            pub_n(id(n_eod_voltage), h(169) / 10.0f);
+            id(lux_hold_dirty_mask) &= ~(1U << 4);
+          } else if (dirty) {
+            id(lux_hold_dirty_mask) = 0;
+          }
+
+          if ((id(lux_hold_valid_mask) & 0x0001) == 0) return;
+          bool is_normal = ((h(21) & (1U << 9)) != 0);
+          if (id(sw_standby).state != is_normal) id(sw_standby).publish_state(is_normal);
+
+          // Inverter Model, Firmware & Phase (1P/3P) auto-detection
+          // Verified against 26 live LuxCloud inverters (TriP2-HB/LB 3P, GEN2, GEN, SNA PRO, SNA, Geta)
+          {
+            uint16_t r0 = h(0), r1 = h(1), dtc = h(19);
+            uint16_t r7 = h(7), r8 = h(8), r9 = h(9), r10 = h(10);
+            char pfx[5] = {
+              static_cast<char>(r7 & 0xFF), static_cast<char>((r7 >> 8) & 0xFF),
+              static_cast<char>(r8 & 0xFF), static_cast<char>((r8 >> 8) & 0xFF), '\0'
+            };
+            char pfx_up[5] = {0, 0, 0, 0, '\0'};
+            bool pfx_ok = true;
+            for (int i = 0; i < 4; i++) {
+              if (pfx[i] < 0x20 || pfx[i] > 0x7E) { pfx_ok = false; break; }
+              pfx_up[i] = (pfx[i] >= 'a' && pfx[i] <= 'z') ? static_cast<char>(pfx[i] - 32) : pfx[i];
+            }
+
+            // Exact LuxCloud FW format: PREFIX-<slaveVersion=r9_hi><fwVersion=r10_lo> (e.g. FAAC-0203, GAaA-0A0A)
+            char fw_buf[32];
+            if (pfx_ok) {
+              snprintf(fw_buf, sizeof(fw_buf), "%s-%02X%02X", pfx, (r9 >> 8) & 0xFF, r10 & 0xFF);
+            } else {
+              snprintf(fw_buf, sizeof(fw_buf), "%04X-%04X-%04X", r7, r8, r9);
+            }
+            std::string fw_str(fw_buf);
+
+            // Restore latched 3-phase flag from NVS if bound to the same 10-char Inverter Serial Number
+            if (!id(lux_3p_nvs_checked) && id(lux_inv_sn).size() == 10 && id(lux_inv_sn) != "0000000000") {
+              id(lux_3p_nvs_checked) = true;
+              auto pref3 = global_preferences->make_preference<std::array<char, 12>>(0x33504853UL);
+              std::array<char, 12> s3{};
+              if (pref3.load(&s3) && static_cast<uint8_t>(s3[11]) == 0x5A &&
+                  memcmp(s3.data(), id(lux_inv_sn).c_str(), 10) == 0 && s3[10] == '3') {
+                id(lux_is_3phase) = true;
+                ESP_LOGI("lux_model", "Restored 3-Phase latch from NVS for SN=%s", id(lux_inv_sn).c_str());
+              }
+            }
+
+            // Detect 3-phase: TriP2 prefixes (GA../GB.., case-insensitive) OR live Vgrid2 > 100V OR 3P DTC
+            bool is_3p = id(lux_is_3phase);
+            if (id(lux_in).size() == 400 && (id(lux_in_valid_mask) & 0x0001) && id(lux_in)[13] > 1000) is_3p = true;
+            if (pfx_ok && ((pfx_up[0] == 'G' && (pfx_up[1] == 'A' || pfx_up[1] == 'B')) ||
+                           strncmp(pfx_up, "DAAB", 4) == 0 || strncmp(pfx_up, "TAAB", 4) == 0)) is_3p = true;
+            if (dtc == 51 || dtc == 52 || dtc == 53 || dtc == 104 || dtc == 105) is_3p = true;
+
+            if (is_3p && !id(lux_is_3phase)) {
+              id(lux_is_3phase) = true;
+              if (id(lux_inv_sn).size() == 10 && id(lux_inv_sn) != "0000000000") {
+                auto pref3 = global_preferences->make_preference<std::array<char, 12>>(0x33504853UL);
+                std::array<char, 12> s3{};
+                memcpy(s3.data(), id(lux_inv_sn).c_str(), 10);
+                s3[10] = '3'; s3[11] = static_cast<char>(0x5A);
+                pref3.save(&s3);
+              }
+            }
+
+            // Decode exact Model name (prefix + hold[0] powerRating bits 7..5)
+            int pr = (r0 >> 5) & 0x07;
+            std::string model_str;
+            if (pfx_ok && strncmp(pfx_up, "GAAA", 4) == 0) {
+              if (pr == 5) model_str = "TriP2-HB-3P 20K";
+              else if (pr == 6) model_str = "TriP2-HB-3P 25K";
+              else if (pr == 7) model_str = "TriP2-HB-3P 30K";
+              else model_str = "TriP2-HB-3P";
+            } else if (pfx_ok && strncmp(pfx_up, "GBAA", 4) == 0) {
+              model_str = (pr == 6) ? "TriP2-LB-3P 20K" : "TriP2-LB-3P";
+            } else if (is_3p) {
+              model_str = pfx_ok ? (std::string("LuxPower 3P (") + pfx + ")") : "LuxPower 3-Phase (TriP)";
+            } else if (pfx_ok && strncmp(pfx_up, "FAAC", 4) == 0) {
+              model_str = "GEN2-LB-EU 14K";
+            } else if (pfx_ok && strncmp(pfx_up, "FAAB", 4) == 0) {
+              model_str = "GEN2 / LXP-LB 12K";
+            } else if (pfx_ok && strncmp(pfx_up, "ACAB", 4) == 0) {
+              model_str = "GEN-LB-EU 6K";
+            } else if (pfx_ok && strncmp(pfx_up, "CHAA", 4) == 0) {
+              model_str = "SNA PRO-EU 6.5K";
+            } else if (pfx_ok && strncmp(pfx_up, "CIAA", 4) == 0) {
+              model_str = "SNA3 / GEN3";
+            } else if (pfx_ok && strncmp(pfx_up, "CBAA", 4) == 0) {
+              model_str = "SNA 5K/6K";
+            } else if (pfx_ok && (strncmp(pfx_up, "CFAA", 4) == 0 || strncmp(pfx_up, "CEAA", 4) == 0)) {
+              model_str = "SNA 12K";
+            } else if (pfx_ok && strncmp(pfx_up, "CJAA", 4) == 0) {
+              model_str = "Geta 3.6K";
+            } else if (pfx_ok && strncmp(pfx_up, "EAAB", 4) == 0) {
+              model_str = "LXP-LB-EU 7K-12K";
+            } else if (pfx_ok && (strncmp(pfx_up, "AAAA", 4) == 0 || strncmp(pfx_up, "AAAB", 4) == 0)) {
+              model_str = "LXP 3K-6K Hybrid";
+            } else if (pfx_ok && strncmp(pfx_up, "BAAB", 4) == 0) {
+              model_str = "LXP-3600 ACS";
+            } else if (pfx_ok && strncmp(pfx_up, "IAAB", 4) == 0) {
+              model_str = "GridBOSS / MID";
+            } else {
+              char mbuf[48];
+              snprintf(mbuf, sizeof(mbuf), "LuxPower (%s / 0x%04X)", pfx_ok ? pfx : "?", r0);
+              model_str = mbuf;
+            }
+            std::string phase_str = is_3p ? "3 Pha" : "1 Pha";
+
+            if (!id(lux_model_logged)) {
+              id(lux_model_logged) = true;
+              ESP_LOGI("lux_model", "RAW h0=0x%04X h1=0x%04X h7..10=%04X %04X %04X %04X h19=%u -> %s | FW=%s | %s",
+                       r0, r1, r7, r8, r9, r10, dtc, model_str.c_str(), fw_str.c_str(), phase_str.c_str());
+            }
+            if (model_str != id(lux_inv_model)) {
+              id(lux_inv_model) = model_str;
+              id(ivt_model).publish_state(model_str);
+            }
+            if (fw_str != id(lux_inv_fw)) {
+              id(lux_inv_fw) = fw_str;
+              id(ivt_firmware).publish_state(fw_str);
+            }
+            if (phase_str != id(lux_inv_phase_str)) {
+              id(lux_inv_phase_str) = phase_str;
+              id(ivt_phase).publish_state(phase_str);
+            }
+          }
+          // 60-minute AC charge timer (identical logic to firmware.otadd.bin)
+          if ((id(lux_hold_valid_mask) & 0x000B) != 0x000B) return;
+          bool is_hybrid = ((h(19) & 0xFFEF) != 0);
+          uint8_t ch = (h(13) >> 8) & 0xFF, cm = h(14) & 0xFF;
+          uint16_t cur_m = ch * 60 + cm;
+
+          if (id(lux_ac60_req) && !id(lux_ac60_active)) {
+            if (id(lux_ac60_stage) == 0) {
+              id(lux_write_single).execute(72, (cm << 8) | ch);
+              id(lux_ac60_stage) = 1;
+            } else if (id(lux_ac60_stage) == 1) {
+              id(lux_write_single).execute(73, (cm << 8) | ((ch + 1) % 24));
+              id(lux_ac60_stage) = 2;
+            } else if (id(lux_ac60_stage) == 2) {
+              if (is_hybrid) id(lux_write_single).execute(120, (h(120) & 0xFFF1) | 0x0002);
+              else id(lux_write_bit).execute(21, 7, true);
+              id(lux_ac60_stage) = 3;
+            } else {
+              id(lux_ac60_active) = true;
+              id(lux_ac60_stage) = 0;
+            }
+          } else if (id(lux_ac60_req) && id(lux_ac60_active)) {
+            uint16_t r72 = h(72), r73 = h(73);
+            uint16_t sm = (r72 & 0xFF) * 60 + ((r72 >> 8) & 0xFF);
+            uint16_t em = (r73 & 0xFF) * 60 + ((r73 >> 8) & 0xFF);
+            bool in_win = (sm <= em) ? (cur_m >= sm && cur_m < em) : (cur_m >= sm || cur_m < em);
+            if (!in_win) {
+              if (is_hybrid) id(lux_write_single).execute(120, h(120) & 0xFFF1);
+              else id(lux_write_bit).execute(21, 7, false);
+              id(lux_ac60_req) = false;
+              id(lux_ac60_active) = false;
+              id(sw_ac_charge_60m).publish_state(false);
+            }
+          } else if (!id(lux_ac60_req) && id(lux_ac60_active)) {
+            if (is_hybrid) id(lux_write_single).execute(120, h(120) & 0xFFF1);
+            else id(lux_write_bit).execute(21, 7, false);
+            id(lux_ac60_active) = false;
+            id(lux_ac60_stage) = 0;
+          }
+
+  # 8. Public WAN IP Fetcher (1s UDP OpenDNS query, refreshes every 15m, zero extra deps)
+  - interval: 1s
+    then:
+      - lambda: |-
+          static constexpr const char *kWanDns[2] = {"208.67.222.222", "208.67.220.220"};
+          static constexpr uint8_t kDnsQ[34] = {
+            0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+            4,'m','y','i','p', 7,'o','p','e','n','d','n','s', 3,'c','o','m', 0,
+            0x00,0x01, 0x00,0x01
+          };
+          auto wan_close = [&]() {
+            if (id(lux_wan_sock) >= 0) {
+              close(id(lux_wan_sock));
+              id(lux_wan_sock) = -1;
+            }
+            id(lux_wan_state) = 0;
+          };
+          uint32_t now = millis();
+          if (id(lux_wan_state) == 0) {
+            if (!network::is_connected()) return;
+            bool due = (id(lux_wan_last_ms) == 0 && now >= 12000) ||
+                       (id(lux_wan_last_ms) != 0 && (now - id(lux_wan_last_ms) >= 900000));
+            if (!due) return;
+            id(lux_wan_last_ms) = now;
+            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd < 0) return;
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            struct sockaddr_in sa {};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(53);
+            sa.sin_addr.s_addr = inet_addr(kWanDns[id(lux_wan_host_idx) & 1]);
+            id(lux_wan_host_idx) = (id(lux_wan_host_idx) + 1) & 1;
+            if (sendto(fd, kDnsQ, sizeof(kDnsQ), 0, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) < 0) {
+              close(fd);
+              return;
+            }
+            id(lux_wan_sock) = fd;
+            id(lux_wan_start_ms) = now;
+            id(lux_wan_state) = 1;
+          } else {
+            int fd = id(lux_wan_sock);
+            if (fd < 0 || (now - id(lux_wan_start_ms) > 5000)) { wan_close(); return; }
+            uint8_t r[128];
+            int n = recv(fd, r, sizeof(r), 0);
+            if (n >= 50 && r[0] == 0x12 && r[1] == 0x34 && (r[3] & 0x0F) == 0 && r[7] >= 1) {
+              char buf[20];
+              snprintf(buf, sizeof(buf), "%u.%u.%u.%u", r[n - 4], r[n - 3], r[n - 2], r[n - 1]);
+              std::string ip(buf);
+              if (ip != id(lux_wan_ip)) {
+                id(lux_wan_ip) = ip;
+                id(wan_ip_sensor).publish_state(ip);
+                ESP_LOGI("wan_ip", "Public WAN IP: %s", ip.c_str());
+              }
+              wan_close();
+            }
+          }
+
+  # 9. Grid Outage & 3-Phase Loss Monitor (1s, 30s debounce, 1P & 3P auto)
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(lux_inv_online) || id(lux_in).size() != 400 || (id(lux_in_valid_mask) & 0x0001) == 0) return;
+          uint16_t vr = id(lux_in)[12], vs = id(lux_in)[13], vt = id(lux_in)[14];
+          std::string cand;
+          if (id(lux_is_3phase)) {
+            bool r_ok = (vr >= 1000), s_ok = (vs >= 1000), t_ok = (vt >= 1000);
+            if (r_ok && s_ok && t_ok) {
+              cand = "Có điện";
+            } else if (!r_ok && !s_ok && !t_ok) {
+              cand = "Mất điện";
+            } else {
+              cand = "Mất pha ";
+              bool first = true;
+              if (!r_ok) { cand += "R"; first = false; }
+              if (!s_ok) { if (!first) cand += ", "; cand += "S"; first = false; }
+              if (!t_ok) { if (!first) cand += ", "; cand += "T"; }
+            }
+          } else {
+            cand = (vr >= 1000) ? "Có điện" : "Mất điện";
+          }
+
+          if (id(lux_grid_status).empty()) {
+            id(lux_grid_status) = cand;
+            id(lux_grid_cand) = cand;
+            id(lux_grid_cnt) = 0;
+            id(grid_status_sensor).publish_state(cand);
+            ESP_LOGI("grid_status", "Grid Status init: %s (Vr=%.1fV Vs=%.1fV Vt=%.1fV)", cand.c_str(), vr / 10.0f, vs / 10.0f, vt / 10.0f);
+            return;
+          }
+          if (cand == id(lux_grid_status)) {
+            id(lux_grid_cand) = cand;
+            id(lux_grid_cnt) = 0;
+            return;
+          }
+          if (cand == id(lux_grid_cand)) {
+            id(lux_grid_cnt)++;
+          } else {
+            id(lux_grid_cand) = cand;
+            id(lux_grid_cnt) = 1;
+          }
+          if (id(lux_grid_cnt) >= 30) {
+            id(lux_grid_status) = cand;
+            id(lux_grid_cnt) = 0;
+            id(grid_status_sensor).publish_state(cand);
+            ESP_LOGW("grid_status", "Grid Status -> %s (Vr=%.1fV Vs=%.1fV Vt=%.1fV)", cand.c_str(), vr / 10.0f, vs / 10.0f, vt / 10.0f);
+          }
+
+  # 10. Hardware Status LEDs (500ms: solid ON when connected, blink when disconnected)
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (id(lux_resetting)) return;
+          static bool blink = false;
+          blink = !blink;
+          auto set_led = [&](output::BinaryOutput *led, bool ok) {
+            if (ok || blink) led->turn_on();
+            else led->turn_off();
+          };
+          set_led(id(led_wifi), network::is_connected());
+          set_led(id(led_inv), id(lux_inv_online));
+          set_led(id(led_cloud), id(lux_cloud_connected));
+
+
+# ==============================================================================
+# Binary Sensors & Text Sensors
+# ==============================================================================
+binary_sensor:
+  - platform: gpio
+    id: reset_button
+    name: "Reset Button"
+    internal: true
+    pin:
+      number: GPIO4
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 50ms
+      - delayed_off: 400ms
+    on_press:
+      then:
+        - logger.log:
+            level: INFO
+            format: "Physical button GPIO4 pressed (hold 10s to reset Wi-Fi & name)"
+        - script.execute: reset_button_hold
+    on_release:
+      then:
+        - script.stop: reset_button_hold
+  - platform: template
+    id: ivt_connection_status
+    name: "Inverter Connection"
+    device_class: connectivity
+    entity_category: diagnostic
+  - platform: template
+    id: lux_cloud_connection_status
+    name: "LuxCloud Connection"
+    device_class: connectivity
+    entity_category: diagnostic
+  - platform: template
+    name: "MQTT Connection"
+    lambda: return id(mqtt_online_state);
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "LAN IP"
+      entity_category: diagnostic
+  - platform: template
+    id: ivt_serial_number
+    name: "Inverter Serial"
+    entity_category: diagnostic
+  - platform: template
+    id: ivt_model
+    name: "Inverter Model"
+    icon: "mdi:solar-power"
+    entity_category: diagnostic
+  - platform: template
+    id: ivt_firmware
+    name: "Inverter Firmware"
+    icon: "mdi:chip"
+    entity_category: diagnostic
+  - platform: template
+    id: ivt_phase
+    name: "Inverter Phase"
+    icon: "mdi:sine-wave"
+    entity_category: diagnostic
+  - platform: template
+    id: lux_server_ip_sensor
+    name: "LuxCloud Server IP"
+    icon: "mdi:server-network"
+    entity_category: diagnostic
+  - platform: template
+    id: wan_ip_sensor
+    name: "WAN IP"
+    icon: "mdi:earth"
+    entity_category: diagnostic
+  - platform: template
+    id: grid_status_sensor
+    name: "Grid Status"
+    icon: "mdi:transmission-tower"
+
+# ==============================================================================
+# Inverter Sensors (All 56 Sensors + Diagnostics from firmware.otadd.bin)
+# ==============================================================================
+sensor:
+  - platform: wifi_signal
+    name: "Wi-Fi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Dongle Uptime"
+    update_interval: 30s
+    entity_category: diagnostic
+  - platform: template
+    id: lux_local_clients
+    name: "Local TCP Clients"
+    icon: "mdi:account-multiple"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+
+  - platform: template
+    id: s_pv1_v
+    name: "PV1 Voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_pv2_v
+    name: "PV2 Voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_pv3_v
+    name: "PV3 Voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_pv1_i
+    name: "PV1 Current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+  - platform: template
+    id: s_pv2_i
+    name: "PV2 Current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+  - platform: template
+    id: s_pv3_i
+    name: "PV3 Current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+  - platform: template
+    id: s_pv1_p
+    name: "PV1 Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pv2_p
+    name: "PV2 Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pv3_p
+    name: "PV3 Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pv_p
+    name: "Solar PV Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pv1_today
+    name: "PV1 Yield Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv2_today
+    name: "PV2 Yield Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv3_today
+    name: "PV3 Yield Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv_today
+    name: "Solar Yield Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv1_total
+    name: "PV1 Total Yield"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv2_total
+    name: "PV2 Total Yield"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv3_total
+    name: "PV3 Total Yield"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_pv_total
+    name: "Solar Total Yield"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_grid_v
+    name: "Grid Voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_grid_f
+    name: "Grid Frequency"
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    device_class: frequency
+    state_class: measurement
+  - platform: template
+    id: s_grid_p
+    name: "Grid Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_grid_imp_today
+    name: "Grid Import Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_grid_exp_today
+    name: "Grid Export Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_batt_v
+    name: "Battery Voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_batt_i
+    name: "Battery Current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+  - platform: template
+    id: s_batt_p
+    name: "Battery Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_ivt_p
+    name: "Inverter Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_batt_soc
+    name: "Battery SOC"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    device_class: battery
+    state_class: measurement
+  - platform: template
+    id: s_batt_dis_today
+    name: "Battery Discharged Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_batt_chg_today
+    name: "Battery Charged Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_load_p
+    name: "Consumption Power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_load_today
+    name: "Consumption Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_load_total
+    name: "Consumption Total"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_batt_chg_total
+    name: "Battery Total Charged"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_batt_dis_total
+    name: "Battery Total Discharged"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_grid_exp_total
+    name: "Grid Total Export"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_grid_imp_total
+    name: "Grid Total Import"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_ac_temp
+    name: "Inner Temp"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    state_class: measurement
+  - platform: template
+    id: s_dc_temp
+    name: "Radiator Temp"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    state_class: measurement
+  - platform: template
+    id: s_battery_temp
+    name: "Battery Temp"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    state_class: measurement
+  - platform: template
+    id: s_loss_today
+    name: "Energy Loss Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total
+  - platform: template
+    id: s_direct_use_today
+    name: "Direct Use Today"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+  - platform: template
+    id: s_ivt_rms_i
+    name: "Inverter RMS Current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+  - platform: template
+    id: s_ivt_state
+    name: "Inverter Status"
+    accuracy_decimals: 0
+    state_class: measurement
+  - platform: template
+    id: s_vgrid1
+    name: "Grid Voltage R"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_vgrid2
+    name: "Grid Voltage S"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_vgrid3
+    name: "Grid Voltage T"
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+  - platform: template
+    id: s_fgrid1
+    name: "Grid Frequency R"
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    device_class: frequency
+    state_class: measurement
+  - platform: template
+    id: s_fgrid2
+    name: "Grid Frequency S"
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    device_class: frequency
+    state_class: measurement
+  - platform: template
+    id: s_fgrid3
+    name: "Grid Frequency T"
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    device_class: frequency
+    state_class: measurement
+  - platform: template
+    id: s_pgrid1
+    name: "Grid Power R"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pgrid2
+    name: "Grid Power S"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pgrid3
+    name: "Grid Power T"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pload1
+    name: "Consumption Power R"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pload2
+    name: "Consumption Power S"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+  - platform: template
+    id: s_pload3
+    name: "Consumption Power T"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+
+# ==============================================================================
+# Inverter Configuration Numbers (All 11 from firmware.otadd.bin)
+# ==============================================================================
+number:
+  - platform: template
+    id: n_discharge_current
+    name: "Discharge Current Limit"
+    unit_of_measurement: "A"
+    device_class: current
+    min_value: 0
+    max_value: 250
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 102
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_charge_current
+    name: "Charge Current Limit"
+    unit_of_measurement: "A"
+    device_class: current
+    min_value: 0
+    max_value: 250
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 101
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_eod_voltage
+    name: "On-Grid Cut-Off Volt"
+    unit_of_measurement: "V"
+    device_class: voltage
+    min_value: 40
+    max_value: 56
+    step: 0.1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 169
+          val: !lambda "return static_cast<int>(lroundf(x * 10.0f));"
+  - platform: template
+    id: n_charge_voltage
+    name: "Charge Voltage Limitation"
+    unit_of_measurement: "V"
+    device_class: voltage
+    min_value: 50
+    max_value: 59
+    step: 0.1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 99
+          val: !lambda "return static_cast<int>(lroundf(x * 10.0f));"
+  - platform: template
+    id: n_cutoff_voltage
+    name: "Off-Grid Cut-Off Volt"
+    unit_of_measurement: "V"
+    device_class: voltage
+    min_value: 40
+    max_value: 56
+    step: 0.1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 100
+          val: !lambda "return static_cast<int>(lroundf(x * 10.0f));"
+  - platform: template
+    id: n_cutoff_soc
+    name: "Off-Grid Cut-Off SOC"
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 90
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 125
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_eod_soc
+    name: "On-Grid Cut-Off SOC"
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 90
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 105
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_ac_charge_power
+    name: "AC Charge Power"
+    unit_of_measurement: "kW"
+    device_class: power
+    min_value: 0
+    max_value: 6.0
+    step: 0.1
+    mode: slider
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 66
+          val: !lambda "return static_cast<int>(lroundf(x * 10.0f));"
+  - platform: template
+    id: n_charge_power
+    name: "Charge Power Control"
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 64
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_discharge_power
+    name: "Discharge Power Control"
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 65
+          val: !lambda "return static_cast<int>(lroundf(x));"
+  - platform: template
+    id: n_ac_charge_batt_current
+    name: "AC Charge Battery Current"
+    unit_of_measurement: "A"
+    device_class: current
+    min_value: 0
+    max_value: 250
+    step: 1
+    mode: box
+    optimistic: true
+    entity_category: config
+    set_action:
+      - script.execute:
+          id: lux_write_single
+          reg: 168
+          val: !lambda "return static_cast<int>(lroundf(x));"
+
+# ==============================================================================
+# LuxCloud Settings, Inverter Switches & Buttons
+# ==============================================================================
+text:
+  - platform: template
+    id: dongle_sn_text
+    name: "Dongle SN"
+    mode: text
+    min_length: 10
+    max_length: 10
+    initial_value: "BA31302885"
+    restore_value: true
+    optimistic: true
+    entity_category: config
+    on_value:
+      then:
+        - script.execute:
+            id: lux_cloud_close
+            next_state: 0
+  - platform: template
+    id: ota_url_text
+    name: "OTA Firmware URL"
+    icon: "mdi:link"
+    mode: text
+    initial_value: "https://raw.githubusercontent.com/bixpii/luxpower-dongle-c3/main/ota-update/firmware.ota.bin"
+    restore_value: true
+    optimistic: true
+    entity_category: config
+
+select:
+  - platform: template
+    id: lux_server_select
+    name: "LuxCloud Server"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    options:
+      - "Mac Dinh"
+      - "Chau A"
+      - "Dong Nam A"
+      - "Chau Au"
+      - "Chau Phi"
+      - "Bac My"
+      - "VN"
+    initial_option: "Mac Dinh"
+    on_value:
+      then:
+        - lambda: |-
+            if (x == "Chau A" || x == "Mac Dinh") id(lux_cloud_set_ip).execute("120.79.53.27");
+            else if (x == "Dong Nam A") id(lux_cloud_set_ip).execute("47.81.11.236");
+            else if (x == "Chau Au") id(lux_cloud_set_ip).execute("8.208.83.249");
+            else if (x == "Chau Phi") id(lux_cloud_set_ip).execute("47.91.87.102");
+            else if (x == "Bac My") id(lux_cloud_set_ip).execute("47.254.33.206");
+            else if (x == "VN") id(lux_cloud_set_ip).execute("47.237.122.22");
+
+switch:
+  - platform: template
+    id: sw_send_luxcloud
+    name: "LuxCloud Upload"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+  - platform: template
+    id: sw_fixed_luxcloud
+    name: "LuxCloud Fixed Server"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+  - platform: template
+    id: sw_ac_charge_60m
+    name: "Quick Charge 1hr"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+    turn_on_action:
+      - lambda: |-
+          id(lux_ac60_req) = true;
+          id(lux_ac60_stage) = 0;
+    turn_off_action:
+      - lambda: |-
+          id(lux_ac60_req) = false;
+  - platform: template
+    id: sw_standby
+    name: "Normal - Standby"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    turn_on_action:
+      - script.execute:
+          id: lux_write_bit
+          reg: 21
+          bit: 9
+          high: true
+    turn_off_action:
+      - script.execute:
+          id: lux_write_bit
+          reg: 21
+          bit: 9
+          high: false
+
+button:
+  - platform: safe_mode
+    name: "Cập nhật phần mềm"
+    entity_category: config
+  - platform: restart
+    name: "Khởi động lại Dongle"
+    entity_category: config
+  - platform: factory_reset
+    name: "Xóa dữ liệu Dongle"
+    entity_category: config
+  - platform: template
+    name: "Restart Inverter"
+    device_class: restart
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: lux_write_bit
+          reg: 11
+          bit: 7
+          high: true
+  - platform: template
+    name: "Update Firmware Online"
+    icon: "mdi:cloud-download"
+    entity_category: config
+    on_press:
+      - ota.http_request.flash:
+          url: !lambda "return id(ota_url_text).state;"
+          md5_url: !lambda 'return id(ota_url_text).state + ".md5";'
+
+# ==============================================================================
+# >>> KẾT THÚC KHU VỰC 1: LUXPOWER DONGLE CORE <<<
+# ==============================================================================
+
+
+# ==============================================================================
+# ==============================================================================
+# >>> BẮT ĐẦU KHU VỰC 2: BỘ TÍNH TIỀN ĐIỆN 3 GIÁ EVN & TIẾT KIỆM MẶT TRỜI <<<
+# ==============================================================================
+# - Toàn bộ bộ tính tiền nằm trọn trong khối `packages: evn_tou_billing:` này.
+# - Tự động tạo THIẾT BỊ MQTT RIÊNG trên Home Assistant: `<dg-MAC> Tính tiền`
+#   (liên kết via_device về `<dg-MAC>`), giúp danh sách cảm biến Inverter sạch gọn
+#   và giảm ~15-20 KB RAM cho ESP32-C3!
+# - Chỉ đọc dữ liệu 1 chiều từ Khu vực 1 (`lux_in`, `lux_hold`, `lux_inv_online`,
+#   `lux_is_3phase`, `mqtt_online_state`).
+# - Muốn sửa đơn giá điện -> chỉnh 3 biến `evn_price_low / normal / peak` (mục 2.1).
+# - Muốn sửa khung giờ -> chỉnh mục 2.4 (`interval: 1s`).
+# - Muốn tắt hẳn bộ tính tiền -> xóa hoặc comment toàn bộ khối `packages:` này.
+# ==============================================================================
+packages:
+  evn_tou_billing:
+    # ------------------------------------------------------------------------------
+    # 2.1. CẤU HÌNH ĐƠN GIÁ ĐIỆN EVN (VND/kWh - ĐÃ GỒM 8% VAT) & BIẾN TRẠNG THÁI
+    #      - 3 Pha (3 giá theo khung giờ):
+    #          Thấp điểm (22h-04h): 1274*1.08 = 1375.92 | Bình thường: 1966*1.08 = 2123.28 | Cao điểm: 3586*1.08 = 3872.88
+    #      - 1 Pha (Sinh hoạt 5 bậc từ 01/11/2026 - sau VAT 8%):
+    #          Bậc 1 (0-100): 2053.08 | Bậc 2 (101-200): 2472.12 | Bậc 3 (201-400): 3125.52
+    #          Bậc 4 (401-700): 3732.48 | Bậc 5 (701+): 4151.52
+    # ------------------------------------------------------------------------------
+    globals:
+      - id: evn_price_low
+        type: double
+        restore_value: no
+        initial_value: "1375.92"
+      - id: evn_price_normal
+        type: double
+        restore_value: no
+        initial_value: "2123.28"
+      - id: evn_price_peak
+        type: double
+        restore_value: no
+        initial_value: "3872.88"
+      - id: evn_t5_p1
+        type: double
+        restore_value: no
+        initial_value: "2053.08"
+      - id: evn_t5_p2
+        type: double
+        restore_value: no
+        initial_value: "2472.12"
+      - id: evn_t5_p3
+        type: double
+        restore_value: no
+        initial_value: "3125.52"
+      - id: evn_t5_p4
+        type: double
+        restore_value: no
+        initial_value: "3732.48"
+      - id: evn_t5_p5
+        type: double
+        restore_value: no
+        initial_value: "4151.52"
+      - id: tou_last_is3p
+        type: int
+        restore_value: no
+        initial_value: "-1"
+      - id: tou_last_tier5
+        type: int
+        restore_value: no
+        initial_value: "-1"
+
+      # RAM double-precision accumulators + flash-safe NVS (key 0x544F5531UL)
+      # [0..2]=GridToday(L,N,P) [3..5]=GridYday [6..8]=GridMonth
+      # [9..11]=PVToday(L,N,P)  [12..14]=PVYday [15..17]=PVMonth
+      # [18]=last_ymd (YYYYMMDD) [19]=last_ym (YYYYMM)
+      - id: tou_acc
+        type: std::array<double, 20>
+        restore_value: no
+      - id: tou_last_ms
+        type: uint32_t
+        restore_value: no
+        initial_value: "0"
+      - id: tou_save_ms
+        type: uint32_t
+        restore_value: no
+        initial_value: "0"
+      - id: tou_last_tariff
+        type: int
+        restore_value: no
+        initial_value: "-1"
+      - id: tou_disc_idx
+        type: int
+        restore_value: no
+        initial_value: "0"
+      - id: tou_dirty_nvs
+        type: bool
+        restore_value: no
+        initial_value: "false"
+      - id: tou_force_pub
+        type: bool
+        restore_value: no
+        initial_value: "true"
+      - id: tou_last_grid_pub
+        type: double
+        restore_value: no
+        initial_value: "-1.0"
+      - id: tou_last_pv_pub
+        type: double
+        restore_value: no
+        initial_value: "-1.0"
+      - id: tou_meta_dirty
+        type: bool
+        restore_value: no
+        initial_value: "true"
+
+    # ------------------------------------------------------------------------------
+    # 2.2. KHỞI TẠO & LƯU NVS KHI KHỞI ĐỘNG / TẮT MÁY (CHỐNG MẤT SỐ LIỆU)
+    # ------------------------------------------------------------------------------
+    esphome:
+      on_boot:
+        - priority: -100
+          then:
+            - lambda: |-
+                id(tou_acc).fill(0.0);
+                {
+                  auto pref = global_preferences->make_preference<std::array<double, 20>>(0x544F5531UL);
+                  std::array<double, 20> saved{};
+                  if (pref.load(&saved) && saved[18] >= 20240101.0 && saved[18] <= 20991231.0) {
+                    id(tou_acc) = saved;
+                    ESP_LOGI("evn_tou", "Restored EVN TOU counters from NVS (day=%.0f, month=%.0f)", saved[18], saved[19]);
+                  }
+                }
+                id(tou_last_ms) = millis();
+                id(tou_save_ms) = millis();
+                id(tou_disc_idx) = 0;
+                id(tou_force_pub) = true;
+                id(tou_meta_dirty) = true;
+      on_shutdown:
+        - priority: 600
+          then:
+            - lambda: |-
+                if (id(tou_acc)[18] >= 20240101.0) {
+                  auto pref = global_preferences->make_preference<std::array<double, 20>>(0x544F5531UL);
+                  pref.save(&id(tou_acc));
+                  global_preferences->sync();
+                }
+
+    # ------------------------------------------------------------------------------
+    # 2.3. ĐỒNG HỒ THỜI GIAN THỰC SNTP (TỰ DỰ PHÒNG BẰNG RTC INVERTER KHI MẤT MẠNG)
+    # ------------------------------------------------------------------------------
+    time:
+      - platform: sntp
+        id: sntp_time
+        timezone: Asia/Ho_Chi_Minh
+        servers:
+          - 0.pool.ntp.org
+          - 1.pool.ntp.org
+          - 2.pool.ntp.org
+
+    # ------------------------------------------------------------------------------
+    # 2.4. BỘ CỘNG DỒN kWh / TIỀN ĐIỆN (1s) & XUẤT THIẾT BỊ MQTT RIÊNG (250ms)
+    # ------------------------------------------------------------------------------
+    interval:
+      # A. EVN 3-Tier TOU Energy & Cost Integrator (1s, SNTP + Inverter RTC fallback, flash-safe NVS)
+      - interval: 1s
+        then:
+          - lambda: |-
+              uint32_t now = millis();
+              uint32_t dt = now - id(tou_last_ms);
+              id(tou_last_ms) = now;
+              if (dt == 0 || dt > 10000) return;
+
+              // Resolve local time: Priority 1 = SNTP (Asia/Ho_Chi_Minh), Priority 2 = Inverter RTC hold[12..14]
+              int y = 0, mo = 0, d = 0, hr = 0, mi = 0;
+              bool is_sun = false;
+              bool time_ok = false;
+              auto t = id(sntp_time).now();
+              if (t.is_valid()) {
+                y = t.year; mo = t.month; d = t.day_of_month;
+                hr = t.hour; mi = t.minute;
+                is_sun = (t.day_of_week == 1);
+                time_ok = true;
+              } else if (id(lux_hold).size() == 240 && (id(lux_hold_valid_mask) & 0x0001)) {
+                uint16_t r12 = id(lux_hold)[12], r13 = id(lux_hold)[13], r14 = id(lux_hold)[14];
+                int ry = 2000 + (r12 & 0xFF), rmo = (r12 >> 8) & 0xFF;
+                int rd = r13 & 0xFF, rhr = (r13 >> 8) & 0xFF, rmi = r14 & 0xFF;
+                if (ry >= 2024 && ry <= 2099 && rmo >= 1 && rmo <= 12 && rd >= 1 && rd <= 31 && rhr <= 23 && rmi <= 59) {
+                  static constexpr int kT[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+                  int yy = ry - (rmo < 3 ? 1 : 0);
+                  int dow0 = (yy + yy / 4 - yy / 100 + yy / 400 + kT[rmo - 1] + rd) % 7;
+                  y = ry; mo = rmo; d = rd; hr = rhr; mi = rmi;
+                  is_sun = (dow0 == 0);
+                  time_ok = true;
+                }
+              }
+              if (!time_ok) return;
+
+              // Xác định khung giờ EVN: 0 = Thấp điểm, 1 = Bình thường, 2 = Cao điểm
+              int mins = hr * 60 + mi;
+              int tier = 1;
+              if (mins >= 22 * 60 || mins < 4 * 60) {
+                tier = 0;
+              } else if (!is_sun && ((mins >= 9 * 60 + 30 && mins < 11 * 60 + 30) || (mins >= 17 * 60 && mins < 20 * 60))) {
+                tier = 2;
+              }
+
+              bool save_now = false;
+              if (tier != id(tou_last_tariff)) {
+                id(tou_last_tariff) = tier;
+                id(tou_meta_dirty) = true;
+                if (id(tou_dirty_nvs)) save_now = true;
+              }
+
+              // Chốt ngày lúc 00:00 & chốt tháng lúc 00:00 ngày mùng 1
+              double cur_ymd = double(y * 10000 + mo * 100 + d);
+              double cur_ym  = double(y * 100 + mo);
+              auto &acc = id(tou_acc);
+              if (acc[18] < 20240101.0) {
+                acc[18] = cur_ymd;
+                acc[19] = cur_ym;
+                save_now = true;
+                id(tou_force_pub) = true;
+              } else if (cur_ymd > acc[18]) {
+                auto to_days = [](int Y, int M, int D) -> int {
+                  Y -= (M <= 2);
+                  int era = Y / 400;
+                  int yoe = Y - era * 400;
+                  int doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+                  int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                  return era * 146097 + doe;
+                };
+                int py = int(acc[18]) / 10000, pm = (int(acc[18]) / 100) % 100, pd = int(acc[18]) % 100;
+                bool consec = (to_days(y, mo, d) - to_days(py, pm, pd)) == 1;
+                for (int k = 0; k < 3; k++) {
+                  acc[3 + k] = consec ? acc[k] : 0.0;
+                  acc[k] = 0.0;
+                  acc[12 + k] = consec ? acc[9 + k] : 0.0;
+                  acc[9 + k] = 0.0;
+                }
+                acc[18] = cur_ymd;
+                if (cur_ym > acc[19]) {
+                  for (int k = 0; k < 3; k++) {
+                    acc[6 + k] = 0.0;
+                    acc[15 + k] = 0.0;
+                  }
+                  acc[19] = cur_ym;
+                }
+                save_now = true;
+                id(tou_force_pub) = true;
+                ESP_LOGI("evn_tou", "Rolled over EVN TOU counters -> day=%.0f month=%.0f (consec=%d)", cur_ymd, cur_ym, consec ? 1 : 0);
+              }
+
+              // Tích phân công suất mua lưới (1 pha & 3 pha tự động) + công suất PV mặt trời
+              if (id(lux_inv_online) && id(lux_in).size() == 400 && (id(lux_in_valid_mask) & 0x0001)) {
+                uint32_t p_grid = id(lux_in)[27];
+                if (id(lux_is_3phase) && (id(lux_in_valid_mask) & (1U << 4))) {
+                  p_grid += uint32_t(id(lux_in)[186]) + uint32_t(id(lux_in)[187]);
+                }
+                uint32_t p_pv = uint32_t(id(lux_in)[7]) + uint32_t(id(lux_in)[8]) + uint32_t(id(lux_in)[9]);
+                if (p_grid > 0) {
+                  double dk = (double(p_grid) * double(dt)) / 3600000000.0;
+                  acc[tier] += dk;
+                  acc[6 + tier] += dk;
+                  id(tou_dirty_nvs) = true;
+                }
+                if (p_pv > 0) {
+                  double dk = (double(p_pv) * double(dt)) / 3600000000.0;
+                  acc[9 + tier] += dk;
+                  acc[15 + tier] += dk;
+                  id(tou_dirty_nvs) = true;
+                }
+              }
+
+              // Lưu NVS định kỳ mỗi 15 phút khi có thay đổi (hoặc ngay lập tức khi đổi khung giờ / chốt ngày)
+              if (save_now || (id(tou_dirty_nvs) && (now - id(tou_save_ms) >= 900000))) {
+                auto pref = global_preferences->make_preference<std::array<double, 20>>(0x544F5531UL);
+                pref.save(&acc);
+                id(tou_save_ms) = now;
+                id(tou_dirty_nvs) = false;
+              }
+
+      # B. Separate HA MQTT Device Publisher: "<dg-MAC> Tính tiền" (51 entities, 3 atomic JSON state topics)
+      - interval: 250ms
+        then:
+          - lambda: |-
+              auto *mc = esphome::mqtt::global_mqtt_client;
+              if (mc == nullptr) return;
+              const std::string pfx = esphome::App.get_name();
+              const std::string mac = esphome::get_mac_address();
+
+              // Subscribe once to the Reset button command topic (<pfx>/evn/reset)
+              static bool sub_done = false;
+              if (!sub_done) {
+                sub_done = true;
+                mc->subscribe(pfx + "/evn/reset", [](const std::string &topic, const std::string &payload) {
+                  for (int i = 0; i < 18; i++) id(tou_acc)[i] = 0.0;
+                  auto pref = global_preferences->make_preference<std::array<double, 20>>(0x544F5531UL);
+                  pref.save(&id(tou_acc));
+                  global_preferences->sync();
+                  id(tou_dirty_nvs) = false;
+                  id(tou_force_pub) = true;
+                  ESP_LOGI("evn_tou", "Reset all EVN TOU counters to 0 via MQTT button");
+                }, 0);
+              }
+
+              static bool prev_mqtt = false;
+              bool cur_mqtt = id(mqtt_online_state);
+              if (cur_mqtt && !prev_mqtt) {
+                mc->publish(pfx + "/status", "online", 0, true);
+                id(tou_disc_idx) = 0;
+                id(tou_force_pub) = true;
+                id(tou_meta_dirty) = true;
+              }
+              prev_mqtt = cur_mqtt;
+              if (!cur_mqtt) return;
+
+              struct EvnEnt {
+                const char *key;
+                const char *name;
+                const char *st;
+                const char *fld;
+                const char *unit;
+                const char *dcla;
+                const char *scla;
+                const char *icon;
+                const char *ecat;
+                int8_t prec;
+                uint8_t scope;  // 0=both, 1=1P only, 3=3P only
+              };
+              static constexpr EvnEnt kEnts[] = {
+                // --- Tab Chẩn đoán (Diagnostic) ---
+                {"billing_mode",         "Chế độ tính tiền",                   "meta",  "mode", "",        "",         "",                 "mdi:meter-electric", "diagnostic", -1, 0},
+                {"tariff_tier",          "Khung giờ điện",                     "meta",  "tier", "",        "",         "",                 "mdi:clock-outline",  "diagnostic", -1, 0},
+                {"tariff_rate",          "Đơn giá hiện tại",                   "meta",  "rate", "VND/kWh", "",         "measurement",      "mdi:cash-clock",     "diagnostic",  0, 0},
+                // --- Tab Cảm biến: Nhóm Tổng hợp (chung cho cả 1P & 3P) ---
+                {"grid_today_total_kwh", "Tổng hợp - Mua lưới hôm nay",        "grid",  "tt",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 0},
+                {"grid_today_total_vnd", "Tổng hợp - Tiền điện hôm nay",       "grid",  "ttv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                {"grid_yday_total_kwh",  "Tổng hợp - Mua lưới hôm qua",        "grid",  "yt",   "kWh",     "energy",   "total",            "",                   "",            2, 0},
+                {"grid_yday_total_vnd",  "Tổng hợp - Tiền điện hôm qua",       "grid",  "ytv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                {"grid_month_total_kwh", "Tổng hợp - Mua lưới tháng này",      "grid",  "mt",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 0},
+                {"grid_month_total_vnd", "Tổng hợp - Tiền điện tháng này",     "grid",  "mtv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                {"pv_today_total_kwh",   "Tổng hợp - Mặt trời hôm nay",        "pv",    "tt",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 0},
+                {"pv_today_total_vnd",   "Tổng hợp - Tiết kiệm hôm nay",       "pv",    "ttv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                {"pv_yday_total_kwh",    "Tổng hợp - Mặt trời hôm qua",        "pv",    "yt",   "kWh",     "energy",   "total",            "",                   "",            2, 0},
+                {"pv_yday_total_vnd",    "Tổng hợp - Tiết kiệm hôm qua",       "pv",    "ytv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                {"pv_month_total_kwh",   "Tổng hợp - Mặt trời tháng này",      "pv",    "mt",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 0},
+                {"pv_month_total_vnd",   "Tổng hợp - Tiết kiệm tháng này",     "pv",    "mtv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 0},
+                // --- Tab Cảm biến: Nhóm 1P (5 bậc sinh hoạt EVN) ---
+                {"grid_month_b1_kwh",    "1P - Mua lưới tháng Bậc 1",          "tier5", "b1k",  "kWh",     "energy",   "total_increasing", "",                   "",            2, 1},
+                {"grid_month_b2_kwh",    "1P - Mua lưới tháng Bậc 2",          "tier5", "b2k",  "kWh",     "energy",   "total_increasing", "",                   "",            2, 1},
+                {"grid_month_b3_kwh",    "1P - Mua lưới tháng Bậc 3",          "tier5", "b3k",  "kWh",     "energy",   "total_increasing", "",                   "",            2, 1},
+                {"grid_month_b4_kwh",    "1P - Mua lưới tháng Bậc 4",          "tier5", "b4k",  "kWh",     "energy",   "total_increasing", "",                   "",            2, 1},
+                {"grid_month_b5_kwh",    "1P - Mua lưới tháng Bậc 5",          "tier5", "b5k",  "kWh",     "energy",   "total_increasing", "",                   "",            2, 1},
+                {"grid_month_b1_vnd",    "1P - Tiền điện tháng Bậc 1",         "tier5", "b1v",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 1},
+                {"grid_month_b2_vnd",    "1P - Tiền điện tháng Bậc 2",         "tier5", "b2v",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 1},
+                {"grid_month_b3_vnd",    "1P - Tiền điện tháng Bậc 3",         "tier5", "b3v",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 1},
+                {"grid_month_b4_vnd",    "1P - Tiền điện tháng Bậc 4",         "tier5", "b4v",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 1},
+                {"grid_month_b5_vnd",    "1P - Tiền điện tháng Bậc 5",         "tier5", "b5v",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 1},
+                // --- Tab Cảm biến: Nhóm 3P (3 khung giờ EVN) ---
+                {"grid_today_low_kwh",   "3P - Mua lưới hôm nay - Thấp điểm",  "grid",  "tl",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_today_norm_kwh",  "3P - Mua lưới hôm nay - Bình thường","grid",  "tn",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_today_peak_kwh",  "3P - Mua lưới hôm nay - Cao điểm",   "grid",  "tp",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_today_low_vnd",   "3P - Tiền điện hôm nay - Thấp điểm", "grid",  "tlv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_today_norm_vnd",  "3P - Tiền điện hôm nay - Bình thường","grid", "tnv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_today_peak_vnd",  "3P - Tiền điện hôm nay - Cao điểm",  "grid",  "tpv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_yday_low_kwh",    "3P - Mua lưới hôm qua - Thấp điểm",  "grid",  "yl",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"grid_yday_norm_kwh",   "3P - Mua lưới hôm qua - Bình thường","grid",  "yn",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"grid_yday_peak_kwh",   "3P - Mua lưới hôm qua - Cao điểm",   "grid",  "yp",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"grid_yday_low_vnd",    "3P - Tiền điện hôm qua - Thấp điểm", "grid",  "ylv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_yday_norm_vnd",   "3P - Tiền điện hôm qua - Bình thường","grid", "ynv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_yday_peak_vnd",   "3P - Tiền điện hôm qua - Cao điểm",  "grid",  "ypv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_month_low_kwh",   "3P - Mua lưới tháng - Thấp điểm",    "grid",  "ml",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_month_norm_kwh",  "3P - Mua lưới tháng - Bình thường",  "grid",  "mn",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_month_peak_kwh",  "3P - Mua lưới tháng - Cao điểm",     "grid",  "mp",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"grid_month_low_vnd",   "3P - Tiền điện tháng - Thấp điểm",   "grid",  "mlv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_month_norm_vnd",  "3P - Tiền điện tháng - Bình thường", "grid",  "mnv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"grid_month_peak_vnd",  "3P - Tiền điện tháng - Cao điểm",    "grid",  "mpv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_today_low_kwh",     "3P - Mặt trời hôm nay - Thấp điểm",  "pv",    "tl",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_today_norm_kwh",    "3P - Mặt trời hôm nay - Bình thường","pv",    "tn",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_today_peak_kwh",    "3P - Mặt trời hôm nay - Cao điểm",   "pv",    "tp",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_today_low_vnd",     "3P - Tiết kiệm hôm nay - Thấp điểm", "pv",    "tlv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_today_norm_vnd",    "3P - Tiết kiệm hôm nay - Bình thường","pv",   "tnv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_today_peak_vnd",    "3P - Tiết kiệm hôm nay - Cao điểm",  "pv",    "tpv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_yday_low_kwh",      "3P - Mặt trời hôm qua - Thấp điểm",  "pv",    "yl",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"pv_yday_norm_kwh",     "3P - Mặt trời hôm qua - Bình thường","pv",    "yn",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"pv_yday_peak_kwh",     "3P - Mặt trời hôm qua - Cao điểm",   "pv",    "yp",   "kWh",     "energy",   "total",            "",                   "",            2, 3},
+                {"pv_yday_low_vnd",      "3P - Tiết kiệm hôm qua - Thấp điểm", "pv",    "ylv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_yday_norm_vnd",     "3P - Tiết kiệm hôm qua - Bình thường","pv",   "ynv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_yday_peak_vnd",     "3P - Tiết kiệm hôm qua - Cao điểm",  "pv",    "ypv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_month_low_kwh",     "3P - Mặt trời tháng - Thấp điểm",    "pv",    "ml",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_month_norm_kwh",    "3P - Mặt trời tháng - Bình thường",  "pv",    "mn",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_month_peak_kwh",    "3P - Mặt trời tháng - Cao điểm",     "pv",    "mp",   "kWh",     "energy",   "total_increasing", "",                   "",            2, 3},
+                {"pv_month_low_vnd",     "3P - Tiết kiệm tháng - Thấp điểm",   "pv",    "mlv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_month_norm_vnd",    "3P - Tiết kiệm tháng - Bình thường", "pv",    "mnv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                {"pv_month_peak_vnd",    "3P - Tiết kiệm tháng - Cao điểm",    "pv",    "mpv",  "VND",     "monetary", "total",            "mdi:cash",           "",            0, 3},
+                // --- Tab Cấu hình (Configuration) ---
+                {"reset_counters",       "Đặt lại bộ đếm tiền điện EVN",       "btn",   "",     "",        "",         "",                 "mdi:counter",        "config",     -1, 0},
+              };
+              static constexpr int kNumEnts = static_cast<int>(sizeof(kEnts) / sizeof(kEnts[0]));
+
+              // 1. Staggered MQTT Discovery (wait until model/phase is detected or 6s elapsed)
+              //    Only publishes entities matching the detected phase (1P or 3P) and clears the other phase!
+              const bool is_3p = id(lux_is_3phase);
+              static uint32_t mqtt_up_ms = 0;
+              if (cur_mqtt && mqtt_up_ms == 0) mqtt_up_ms = millis();
+              if (!cur_mqtt) mqtt_up_ms = 0;
+              if (id(tou_disc_idx) < kNumEnts) {
+                if (!id(lux_model_logged) && (millis() - mqtt_up_ms < 6000)) return;
+                std::string pfx_id = pfx;
+                for (char &ch : pfx_id) if (ch == '-') ch = '_';
+                std::string disp = esphome::App.get_friendly_name();
+                if (disp.empty()) disp = pfx;
+                std::string dev = "{\"ids\":[\"" + mac + "_evn\"],\"name\":\"" + disp +
+                                  " Tính tiền\",\"mf\":\"solarbox\",\"mdl\":\"EVN 1P/3P TOU\",\"sw\":\"2026.12.04-luxcloud-v7-grid-status\",\"via_device\":\"" +
+                                  mac + "\"}";
+                for (int n = 0; n < 4 && id(tou_disc_idx) < kNumEnts; n++) {
+                  const auto &e = kEnts[id(tou_disc_idx)++];
+                  bool is_btn = (e.st[0] == 'b');
+                  const char *dom = is_btn ? "button" : "sensor";
+                  std::string dt = std::string("homeassistant/") + dom + "/" + pfx + "_evn/" + e.key + "/config";
+                  bool active = (e.scope == 0) || (e.scope == 1 && !is_3p) || (e.scope == 3 && is_3p);
+                  if (!active) {
+                    mc->publish(dt, std::string(""), 0, true);
+                    continue;
+                  }
+                  std::string pl = "{\"name\":\"";
+                  pl += e.name;
+                  pl += "\",\"default_entity_id\":\"";
+                  pl += dom; pl += "."; pl += pfx_id; pl += "_evn_"; pl += e.key;
+                  pl += "\",\"uniq_id\":\"" + mac + "_evn_" + e.key + "\",\"avty_t\":\"" + pfx + "/status\"";
+                  if (is_btn) {
+                    pl += ",\"cmd_t\":\"" + pfx + "/evn/reset\"";
+                  } else {
+                    pl += ",\"stat_t\":\"" + pfx + "/evn/" + e.st + "\",\"val_tpl\":\"{{ value_json." + e.fld + " }}\"";
+                  }
+                  if (e.ecat[0]) { pl += ",\"ent_cat\":\""; pl += e.ecat; pl += "\""; }
+                  if (e.unit[0]) { pl += ",\"unit_of_meas\":\""; pl += e.unit; pl += "\""; }
+                  if (e.dcla[0]) { pl += ",\"dev_cla\":\""; pl += e.dcla; pl += "\""; }
+                  if (e.scla[0]) { pl += ",\"stat_cla\":\""; pl += e.scla; pl += "\""; }
+                  if (e.icon[0]) { pl += ",\"ic\":\""; pl += e.icon; pl += "\""; }
+                  if (e.prec >= 0) { pl += ",\"sug_dsp_prc\":"; pl += std::to_string(e.prec); }
+                  pl += ",\"dev\":" + dev + "}";
+                  mc->publish(dt, pl, 0, true);
+                }
+                if (id(tou_disc_idx) == kNumEnts) {
+                  id(tou_last_is3p) = is_3p ? 1 : 0;
+                  ESP_LOGI("evn_tou", "Published MQTT Discovery for '%s Tính tiền' (mode=%s)", pfx.c_str(), is_3p ? "3P" : "1P");
+                }
+                return;
+              }
+
+              // 2. Publish atomic JSON states (retained, change-only, auto 1P 5-tier / 3P 3-tier)
+              const auto &a = id(tou_acc);
+              const double kR[3] = {id(evn_price_low), id(evn_price_normal), id(evn_price_peak)};
+              const double kP5[5] = {id(evn_t5_p1), id(evn_t5_p2), id(evn_t5_p3), id(evn_t5_p4), id(evn_t5_p5)};
+              auto calc_t5 = [&](double kwh, double *ok = nullptr, double *ov = nullptr) -> double {
+                static constexpr double kCap[4] = {100.0, 100.0, 200.0, 300.0};
+                double rem = kwh > 0.0 ? kwh : 0.0, tot = 0.0;
+                for (int i = 0; i < 5; i++) {
+                  double seg = (i < 4) ? std::min(rem, kCap[i]) : rem;
+                  double v = seg * kP5[i];
+                  if (ok) ok[i] = seg;
+                  if (ov) ov[i] = v;
+                  tot += v;
+                  rem -= seg;
+                }
+                return tot;
+              };
+
+              double m_grid_kwh = a[6] + a[7] + a[8];
+              int t5_idx = (m_grid_kwh <= 100.0) ? 0 : (m_grid_kwh <= 200.0) ? 1 : (m_grid_kwh <= 400.0) ? 2 : (m_grid_kwh <= 700.0) ? 3 : 4;
+              if (id(tou_last_is3p) != (is_3p ? 1 : 0)) {
+                id(tou_last_is3p) = is_3p ? 1 : 0;
+                id(tou_disc_idx) = 0;
+                id(tou_meta_dirty) = true;
+                id(tou_force_pub) = true;
+              }
+              if (!is_3p && id(tou_last_tier5) != t5_idx) {
+                id(tou_last_tier5) = t5_idx;
+                id(tou_meta_dirty) = true;
+              }
+
+              if ((id(tou_meta_dirty) || id(tou_force_pub)) && id(tou_last_tariff) >= 0) {
+                static constexpr const char *kN[3] = {"Thấp điểm", "Bình thường", "Cao điểm"};
+                static constexpr const char *kN5[5] = {"Bậc 1", "Bậc 2", "Bậc 3", "Bậc 4", "Bậc 5"};
+                char mbuf[128];
+                if (is_3p) {
+                  int tr = id(tou_last_tariff);
+                  snprintf(mbuf, sizeof(mbuf), "{\"tier\":\"%s\",\"rate\":%.0f,\"mode\":\"3 Pha (3 giá)\"}", kN[tr], kR[tr]);
+                } else {
+                  snprintf(mbuf, sizeof(mbuf), "{\"tier\":\"%s\",\"rate\":%.0f,\"mode\":\"1 Pha (5 bậc)\"}", kN5[t5_idx], kP5[t5_idx]);
+                }
+                mc->publish(pfx + "/evn/meta", std::string(mbuf), 0, true);
+                id(tou_meta_dirty) = false;
+              }
+
+              if (id(tou_acc)[18] < 20240101.0) return;
+              auto build_json = [&](int b, bool is_pv, char *out, size_t sz) {
+                double t0 = a[b], t1 = a[b+1], t2 = a[b+2], tt = t0 + t1 + t2;
+                double y0 = a[b+3], y1 = a[b+4], y2 = a[b+5], yt = y0 + y1 + y2;
+                double m0 = a[b+6], m1 = a[b+7], m2 = a[b+8], mt = m0 + m1 + m2;
+                double tv0 = 0, tv1 = 0, tv2 = 0, ttv = 0;
+                double yv0 = 0, yv1 = 0, yv2 = 0, ytv = 0;
+                double mv0 = 0, mv1 = 0, mv2 = 0, mtv = 0;
+                if (is_3p) {
+                  tv0 = t0 * kR[0]; tv1 = t1 * kR[1]; tv2 = t2 * kR[2]; ttv = tv0 + tv1 + tv2;
+                  yv0 = y0 * kR[0]; yv1 = y1 * kR[1]; yv2 = y2 * kR[2]; ytv = yv0 + yv1 + yv2;
+                  mv0 = m0 * kR[0]; mv1 = m1 * kR[1]; mv2 = m2 * kR[2]; mtv = mv0 + mv1 + mv2;
+                } else if (!is_pv) {
+                  double before_t = std::max(0.0, mt - tt);
+                  double before_y = std::max(0.0, before_t - yt);
+                  mtv = calc_t5(mt);
+                  ttv = mtv - calc_t5(before_t);
+                  ytv = calc_t5(before_t) - calc_t5(before_y);
+                } else {
+                  double base_m = calc_t5(m_grid_kwh);
+                  ttv = calc_t5(m_grid_kwh + tt) - base_m;
+                  ytv = calc_t5(m_grid_kwh + yt) - base_m;
+                  mtv = calc_t5(m_grid_kwh + mt) - base_m;
+                }
+                snprintf(out, sz,
+                  "{\"tl\":%.2f,\"tn\":%.2f,\"tp\":%.2f,\"tt\":%.2f,\"tlv\":%.0f,\"tnv\":%.0f,\"tpv\":%.0f,\"ttv\":%.0f,"
+                  "\"yl\":%.2f,\"yn\":%.2f,\"yp\":%.2f,\"yt\":%.2f,\"ylv\":%.0f,\"ynv\":%.0f,\"ypv\":%.0f,\"ytv\":%.0f,"
+                  "\"ml\":%.2f,\"mn\":%.2f,\"mp\":%.2f,\"mt\":%.2f,\"mlv\":%.0f,\"mnv\":%.0f,\"mpv\":%.0f,\"mtv\":%.0f}",
+                  t0, t1, t2, tt, tv0, tv1, tv2, ttv,
+                  y0, y1, y2, yt, yv0, yv1, yv2, ytv,
+                  m0, m1, m2, mt, mv0, mv1, mv2, mtv);
+              };
+
+              double g_sig = a[0] + a[1] + a[2] + a[6] + a[7] + a[8];
+              double p_sig = a[9] + a[10] + a[11] + a[15] + a[16] + a[17];
+              bool force = id(tou_force_pub);
+              char jbuf[480];
+              if (force || std::fabs(g_sig - id(tou_last_grid_pub)) >= 0.005) {
+                build_json(0, false, jbuf, sizeof(jbuf));
+                mc->publish(pfx + "/evn/grid", std::string(jbuf), 0, true);
+                double ok[5]{0}, ov[5]{0};
+                if (!is_3p) calc_t5(m_grid_kwh, ok, ov);
+                snprintf(jbuf, sizeof(jbuf),
+                  "{\"b1k\":%.2f,\"b2k\":%.2f,\"b3k\":%.2f,\"b4k\":%.2f,\"b5k\":%.2f,"
+                  "\"b1v\":%.0f,\"b2v\":%.0f,\"b3v\":%.0f,\"b4v\":%.0f,\"b5v\":%.0f}",
+                  ok[0], ok[1], ok[2], ok[3], ok[4], ov[0], ov[1], ov[2], ov[3], ov[4]);
+                mc->publish(pfx + "/evn/tier5", std::string(jbuf), 0, true);
+                id(tou_last_grid_pub) = g_sig;
+              }
+              if (force || std::fabs(p_sig - id(tou_last_pv_pub)) >= 0.005) {
+                build_json(9, true, jbuf, sizeof(jbuf));
+                mc->publish(pfx + "/evn/pv", std::string(jbuf), 0, true);
+                id(tou_last_pv_pub) = p_sig;
+              }
+              if (force) id(tou_force_pub) = false;
