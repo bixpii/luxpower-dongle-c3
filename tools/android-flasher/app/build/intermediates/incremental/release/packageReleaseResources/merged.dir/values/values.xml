@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LuxPowerFlasher" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#0F62FE</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#E0ECFF</item>
+        <item name="colorOnSecondaryContainer">#003B99</item>
+        <item name="android:statusBarColor">#F4F7FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

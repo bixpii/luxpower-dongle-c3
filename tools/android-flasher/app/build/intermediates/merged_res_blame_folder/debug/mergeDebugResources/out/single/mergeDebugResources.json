@@ -1,0 +1,14 @@
+[
+    {
+        "merged": "com.bixpii.luxpowerflasher.app-debug-31:/xml_device_filter.xml.flat",
+        "source": "com.bixpii.luxpowerflasher.app-main-33:/xml/device_filter.xml"
+    },
+    {
+        "merged": "com.bixpii.luxpowerflasher.app-debug-31:/mipmap-xxxhdpi_ic_launcher.png.flat",
+        "source": "com.bixpii.luxpowerflasher.app-main-33:/mipmap-xxxhdpi/ic_launcher.png"
+    },
+    {
+        "merged": "com.bixpii.luxpowerflasher.app-debug-31:/layout_activity_main.xml.flat",
+        "source": "com.bixpii.luxpowerflasher.app-main-33:/layout/activity_main.xml"
+    }
+]
