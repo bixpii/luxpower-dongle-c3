@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .esphome/
+
+# Android build artifacts
+tools/android-flasher/.gradle/
+tools/android-flasher/build/
+tools/android-flasher/app/build/

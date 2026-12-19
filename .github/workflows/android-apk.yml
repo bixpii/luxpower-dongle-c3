@@ -47,11 +47,11 @@ jobs:
 
       - name: Commit APK into tools folder
         run: |
-          rm -f tools/Yan-LuxDongle-Flasher.apk
+          git rm -f --ignore-unmatch tools/Yan-LuxDongle-Flasher.apk
           cp LuxFlasher.apk tools/LuxFlasher.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A tools/
+          git add tools/LuxFlasher.apk
           if ! git diff --cached --quiet; then
             git commit -m "Update built tools/LuxFlasher.apk [skip ci]"
             git push
