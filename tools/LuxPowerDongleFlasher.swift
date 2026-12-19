@@ -387,6 +387,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         solutionCard.addSubview(solutionTitle)
         solutionCard.addSubview(solutionBody)
 
+        // 7. Brand Footer
+        let footerLeft = makeLabel("© 2027 Yan - IoT  •  All Rights Reserved", size: 11, weight: .medium, color: .secondaryLabelColor)
+        let footerRight = makeLabel("Hỗ trợ: 0393.656.939  •  bixpii@gmail.com", size: 11, weight: .regular, color: .secondaryLabelColor)
+        content.addSubview(footerLeft)
+        content.addSubview(footerRight)
+
         // Auto Layout Constraints
         NSLayoutConstraint.activate([
             iconBox.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
@@ -529,7 +535,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             solutionCard.leadingAnchor.constraint(equalTo: settingsCard.leadingAnchor),
             solutionCard.trailingAnchor.constraint(equalTo: settingsCard.trailingAnchor),
-            solutionCard.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            solutionCard.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -10),
+
+            footerLeft.leadingAnchor.constraint(equalTo: settingsCard.leadingAnchor, constant: 2),
+            footerLeft.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+
+            footerRight.centerYAnchor.constraint(equalTo: footerLeft.centerYAnchor),
+            footerRight.trailingAnchor.constraint(equalTo: settingsCard.trailingAnchor, constant: -2),
 
             solutionIcon.topAnchor.constraint(equalTo: solutionCard.topAnchor, constant: 11),
             solutionIcon.leadingAnchor.constraint(equalTo: solutionCard.leadingAnchor, constant: 14),
