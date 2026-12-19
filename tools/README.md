@@ -67,3 +67,4 @@ Công cụ chuyên dụng để **Backup Firmware Gốc (4 MB)**, **Nạp Firmwa
 - `LuxPowerDongleFlasher.swift`: Mã nguồn giao diện macOS (Swift / AppKit).
 - `build_mac_app.sh`: Script tự biên dịch & đóng gói `.app` trên macOS.
 - `app-icon-master.png`: Logo ứng dụng độ phân giải `1024×1024`.
+- `android-flasher/`: Mã nguồn app Android OTG (`Yan LuxDongle Flasher`, tự build thành `.apk` qua GitHub Actions).

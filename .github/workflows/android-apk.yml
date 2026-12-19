@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'android-flasher/**'
+      - 'tools/android-flasher/**'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
@@ -27,12 +27,12 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Release & Debug APK
-        working-directory: android-flasher
+        working-directory: tools/android-flasher
         run: gradle assembleRelease assembleDebug --no-daemon
 
       - name: Rename APK
         run: |
-          cp android-flasher/app/build/outputs/apk/release/app-release.apk Yan-LuxDongle-Flasher.apk
+          cp tools/android-flasher/app/build/outputs/apk/release/app-release.apk Yan-LuxDongle-Flasher.apk
           ls -lh Yan-LuxDongle-Flasher.apk
 
       - name: Upload APK Artifact
