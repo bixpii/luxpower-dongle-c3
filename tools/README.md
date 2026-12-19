@@ -11,8 +11,8 @@ Công cụ chuyên dụng để **Backup Firmware Gốc (4 MB)**, **Nạp Firmwa
 - Giải nén và kéo **`LuxPower Dongle Flasher.app`** vào thư mục **Applications (Ứng dụng)** rồi mở lên dùng (không cần gõ lệnh Terminal).
 
 ### Trên điện thoại Android (Samsung S22 Ultra / Android 8.0+)
-- Vào tab **Actions** trên GitHub → chọn bản build mới nhất có dấu tích xanh → tải mục **`Yan-LuxDongle-Flasher-APK`**.
-- Giải nén lấy file **`Yan-LuxDongle-Flasher.apk`** cài lên điện thoại.
+- Tải trực tiếp file **`Yan-LuxDongle-Flasher.apk`** ngay trong thư mục `tools/` này (hoặc trong tab **Actions** trên GitHub).
+- Cài file **`Yan-LuxDongle-Flasher.apk`** lên điện thoại.
 - Chuẩn bị thêm **đầu chuyển USB-C OTG** để cắm bộ chuyển **USB-TTL (CH340 / CP2102)** vào điện thoại.
 
 ---
@@ -64,6 +64,7 @@ Công cụ chuyên dụng để **Backup Firmware Gốc (4 MB)**, **Nạp Firmwa
 ## 6. Cấu trúc thư mục `tools/`
 
 - `LuxPower-Dongle-Flasher-macOS.zip`: Bản app macOS đóng gói sẵn (giải nén là chạy).
+- `Yan-LuxDongle-Flasher.apk`: File cài đặt app Android (cài thẳng lên điện thoại Samsung / Android).
 - `LuxPowerDongleFlasher.swift`: Mã nguồn giao diện macOS (Swift / AppKit).
 - `build_mac_app.sh`: Script tự biên dịch & đóng gói `.app` trên macOS.
 - `app-icon-master.png`: Logo ứng dụng độ phân giải `1024×1024`.
