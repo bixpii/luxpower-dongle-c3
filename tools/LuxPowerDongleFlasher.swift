@@ -186,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         iconBox.addSubview(iconView)
 
         let titleLabel = makeLabel("LuxPower Dongle Flasher", size: 18, weight: .bold)
-        let subLabel = makeLabel("Backup & Nạp Firmware ESP32-C3 • Yan-IoT DEV v1.4", size: 12, weight: .regular, color: .secondaryLabelColor)
+        let subLabel = makeLabel("Công cụ Backup và Flash Custom Firmware ESPHOME cho Luxpower Dongle E", size: 12, weight: .regular, color: .secondaryLabelColor)
         content.addSubview(titleLabel)
         content.addSubview(subLabel)
 
